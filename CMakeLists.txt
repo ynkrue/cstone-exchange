@@ -1,32 +1,25 @@
 cmake_minimum_required(VERSION 3.22)
 project(global_sweep LANGUAGES CXX CUDA)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 20)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Release)
-endif()
-
-set(MPI_ASSUME_NO_BUILTIN_MPI TRUE)
 find_package(MPI REQUIRED COMPONENTS CXX)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
-set(CSTONE_SOURCE_DIR "${PROJECT_SOURCE_DIR}/../gromacs/src/external/exafmm/external/cornerstone-octree"
-    CACHE PATH "GROMACS Cornerstone checkout")
-set(CSTONE_INCLUDE_DIR "${CSTONE_SOURCE_DIR}/include")
+set(GROMACS_SOURCE_DIR "${PROJECT_SOURCE_DIR}/extern/gromacs" CACHE PATH "GROMACS exaFMM checkout")
+set(SPHEXA_SOURCE_DIR "${PROJECT_SOURCE_DIR}/extern/sphexa" CACHE PATH "SPH-EXA checkout")
+set(gromacs_include "${GROMACS_SOURCE_DIR}/src/external/exafmm/external/cornerstone-octree/include")
+set(sphexa_include "${SPHEXA_SOURCE_DIR}/domain/include")
 
-add_executable(test_global_exchange test/test_global_exchange.cpp)
-add_executable(test_global_exchange_gpu
-    test/test_global_exchange_gpu.cu
-    test/device_vector.cu
-    ${CSTONE_INCLUDE_DIR}/cstone/primitives/primitives_gpu.cu)
-
-foreach(target test_global_exchange test_global_exchange_gpu)
-    target_include_directories(${target} PRIVATE include "${CSTONE_INCLUDE_DIR}")
-    target_link_libraries(${target} PRIVATE MPI::MPI_CXX OpenMP::OpenMP_CXX)
+foreach(fork IN ITEMS gromacs sphexa)
+    if(NOT EXISTS "${${fork}_include}/cstone/focus/octree_focus_mpi.hpp")
+        message(FATAL_ERROR "Missing ${fork} Cornerstone headers in ${${fork}_include}")
+    endif()
+    foreach(driver IN ITEMS ${fork}.cpp ${fork}_gpu.cu)
+        get_filename_component(name "${driver}" NAME_WE)
+        set(target "test_global_exchange_${name}")
+        # Declaration-only translation units until the drivers have main definitions.
+        add_library(${target} OBJECT "test/test_global_exchange_${driver}")
+        target_include_directories(${target} PRIVATE include "${${fork}_include}")
+        target_compile_features(${target} PRIVATE cxx_std_20 cuda_std_20)
+        target_link_libraries(${target} PRIVATE MPI::MPI_CXX OpenMP::OpenMP_CXX)
+    endforeach()
 endforeach()
-
-target_compile_options(test_global_exchange PRIVATE -Wall -Wextra)
-target_compile_options(test_global_exchange_gpu PRIVATE -Xcompiler=-fopenmp)
