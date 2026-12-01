@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <functional>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
@@ -53,31 +52,21 @@ bool macFails(KeyType prefix, const IBox& target, float invThetaEff, T macScale,
     return evaluateMacPbc(makeVec3(c), c[3] * macScale, tc, ts, box);
 }
 
-//! @brief boxes of the ranks that agree with rank in the bits of mask, rank included
+/*! @brief boxes of the ranks that get the data of rank after the round with low low bits, rank included
+ *
+ * The ranks agree with rank in the bits from nodeBits to low. The bits below nodeBits are free, since the whole node
+ * receives a bundle.
+ */
 template<class KeyType>
-std::vector<IBox> receiverBoxes(const SfcAssignment<KeyType>& assignment, int rank, int mask)
+std::vector<IBox> receiverBoxes(const SfcAssignment<KeyType>& assignment, int rank, int nodeBits, int low)
 {
-    unsigned          free = (assignment.numRanks() - 1) & ~mask;
+    int               fixed = (1 << low) - (1 << nodeBits);
     std::vector<IBox> boxes;
-    unsigned          sub = 0;
-    do
+    for (int r = 0; r < assignment.numRanks(); ++r)
     {
-        int r = (rank & mask) | sub;
-        boxes.push_back(assignmentIBox(assignment[r], assignment[r + 1]));
-        sub = (sub - free) & free;
-    } while (sub != 0);
+        if (((r ^ rank) & fixed) == 0) { boxes.push_back(assignmentIBox(assignment[r], assignment[r + 1])); }
+    }
     return boxes;
-}
-
-//! @brief 0, 1 or 2 if none, some or all ranks of node prefix agree with rank outside the bits of mask
-template<class KeyType>
-int knownRanks(const SfcAssignment<KeyType>& assignment, KeyType prefix, int rank, int mask)
-{
-    auto [start, end] = decodePlaceholderBit2K(prefix);
-    int lo            = assignment.findRank(start);
-    int block         = assignment.findRank(end - 1) - lo;
-    if ((lo ^ rank) & ~mask & ~block) { return 0; }
-    return (block & ~mask) ? 1 : 2;
 }
 
 /*! @brief true if some target needs node prefix
@@ -102,73 +91,54 @@ bool needs(KeyType prefix, bool isLeaf, std::span<const IBox> targets, float inv
     return false;
 }
 
-/*! @brief rank bits known after each round of the rank relay, the first mask is 0
+/*! @brief number of rank bits known after each round, entry 0 is the node block (empty without node peers)
  *
  * Every round adds 3 bits, so a rank has at most 7 partners per round and each round completes one tree level. The
- * first round adds 3 - log2(leavesPerRank) bits to align the later rounds with the levels.
+ * first round adds 3 - log2(leavesPerRank) bits to align the later rounds with the levels. With nodeBits > 0 the
+ * rounds add up to 3 + nodeBits bits, since the partner nodes of a round are shared by the 2^nodeBits ranks of a node,
+ * which gives again about 8 partners per rank. The earlier rounds take the remainder.
  */
-inline std::vector<int> levelMasks(int numRanks, int leavesPerRank)
+inline std::vector<int> roundBits(int numRanks, int nodeBits, int leavesPerRank)
 {
-    if (leavesPerRank != 1 && leavesPerRank != 2 && leavesPerRank != 4)
+    if (!std::has_single_bit(unsigned(numRanks)) || (leavesPerRank != 1 && leavesPerRank != 2 && leavesPerRank != 4))
     {
-        throw std::runtime_error("the rank relay needs 1, 2 or 4 leaves per rank");
+        throw std::runtime_error("the sweep needs a power of two of ranks and 1, 2 or 4 leaves per rank");
     }
     int              rankBits = std::countr_zero(unsigned(numRanks));
-    std::vector<int> masks{0};
-    for (int bits = 3 - std::countr_zero(unsigned(leavesPerRank));; bits += 3)
+    std::vector<int> bits{nodeBits};
+    if (nodeBits == 0)
     {
-        masks.push_back((1 << std::min(bits, rankBits)) - 1);
-        if (bits >= rankBits) { break; }
+        for (int low = 3 - std::countr_zero(unsigned(leavesPerRank));; low += 3)
+        {
+            bits.push_back(std::min(low, rankBits));
+            if (low >= rankBits) { break; }
+        }
+        return bits;
     }
-    return masks;
-}
 
-/*! @brief rank bits known after each round of the node relay, the first mask is unitMask
- *
- * The other bits follow lowest first, spread evenly over the fewest rounds of at most 3 + popcount(unitMask) bits.
- * With 4 ranks per node that is up to 31 partner nodes per round, about 8 per rank, as many as in the rank relay.
- */
-inline std::vector<int> roundMasks(int numRanks, int unitMask)
-{
-    int maxBits   = 3 + std::popcount(unsigned(unitMask));
-    int rest      = (numRanks - 1) & ~unitMask;
-    int numBits   = std::popcount(unsigned(rest));
-    int numRounds = (numBits + maxBits - 1) / maxBits;
-
-    std::vector<int> masks{unitMask};
+    int rest      = rankBits - nodeBits;
+    int numRounds = (rest + 3 + nodeBits - 1) / (3 + nodeBits);
     for (int r = 0; r < numRounds; ++r)
     {
-        int mask = masks.back();
-        for (int b = 0; b < numBits / numRounds + (r < numBits % numRounds ? 1 : 0); ++b)
-        {
-            mask |= rest & -rest;
-            rest &= rest - 1;
-        }
-        masks.push_back(mask);
+        bits.push_back(bits.back() + rest / numRounds + (r < rest % numRounds ? 1 : 0));
     }
-    return masks;
+    return bits;
 }
 
-/*! @brief rank bits that differ within the node of rank, throws if the node is not an aligned block of ranks
+/*! @brief log2 of the number of ranks of the node, throws if the node is not an aligned block of SFC ranks
  *
- * The ranks of the node must be exactly the ranks that agree with rank outside the mask. All nodes must give the same
- * mask, otherwise the ranks compute different schedules. The job layout ensures this with the same number of ranks on
- * every node, placed in blocks.
+ * All nodes must give the same result, otherwise the ranks compute different schedules.
  */
-inline int nodeMask(std::span<const int> nodePeers, int rank)
+inline int nodeBits(std::span<const int> nodePeers, int rank)
 {
-    int mask = 0;
-    for (int r : nodePeers)
+    int  n  = int(nodePeers.size());
+    bool ok = std::has_single_bit(unsigned(n));
+    for (int i = 0; ok && i < n; ++i)
     {
-        mask |= r ^ rank;
+        ok = nodePeers[i] == (rank & ~(n - 1)) + i;
     }
-    bool ascending = std::ranges::adjacent_find(nodePeers, std::greater_equal{}) == nodePeers.end();
-    bool contained = std::ranges::binary_search(nodePeers, rank);
-    if (!ascending || !contained || int(nodePeers.size()) != 1 << std::popcount(unsigned(mask)))
-    {
-        throw std::runtime_error("the ranks of the node are not an aligned block of SFC ranks");
-    }
-    return mask;
+    if (!ok) { throw std::runtime_error("the ranks of the node are not an aligned block of SFC ranks"); }
+    return std::countr_zero(unsigned(n));
 }
 
 /*! @brief true if the node or one of its ancestors is needed by some receiver */
@@ -186,69 +156,34 @@ bool covered(KeyType prefix, bool isLeaf, std::span<const IBox> receivers, float
     return false;
 }
 
-//! @brief maximal tree nodes known to rank when it agrees with the ranks of the nodes outside the bits of mask
-template<class KeyType>
-std::vector<TreeNodeIndex> coverNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                                      int rank, int mask)
-{
-    std::vector<TreeNodeIndex> cover, stack{0};
-    while (!stack.empty())
-    {
-        TreeNodeIndex i = stack.back();
-        stack.pop_back();
-        int known = knownRanks(assignment, tree.prefixes[i], rank, mask);
-        if (known == 2) { cover.push_back(i); }
-        else if (known == 1)
-        {
-            for (int c = 0; c < 8; ++c)
-            {
-                stack.push_back(tree.childOffsets[i] + c);
-            }
-        }
-    }
-    return cover;
-}
-
-//! @brief internal nodes rank computes at the end of round t, deepest first, round -1 is the local upsweep
-template<class KeyType, class T>
-std::vector<TreeNodeIndex> computeNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                                        std::span<const int> masks, int t, int rank, std::span<const IBox> receivers,
-                                        float invThetaEff, T tol, const Box<T>& box)
-{
-    int prevMask = t > 0 ? masks[t - 1] : 0;
-
-    std::vector<TreeNodeIndex> nodes, stack = coverNodes(tree, assignment, rank, t < 0 ? 0 : masks[t]);
-    while (!stack.empty())
-    {
-        TreeNodeIndex i = stack.back();
-        stack.pop_back();
-        KeyType prefix = tree.prefixes[i];
-        if (tree.childOffsets[i] == 0) { continue; }
-        int first = assignment.findRank(decodePlaceholderBit(prefix));
-        if (t >= 0 && knownRanks(assignment, prefix, first, prevMask) == 2) { continue; }
-
-        // the root has no parent for the MAC test and nobody needs it
-        if (i != 0 && covered(prefix, false, receivers, invThetaEff, tol, box)) { nodes.push_back(i); }
-        for (int c = 0; c < 8; ++c)
-        {
-            stack.push_back(tree.childOffsets[i] + c);
-        }
-    }
-
-    // tree nodes are ordered by level, so descending indices are deepest first
-    std::sort(nodes.rbegin(), nodes.rend());
-    return nodes;
-}
-
-//! @brief nodes in or below the cover of src that the receivers need, plus cover nodes with a needed ancestor
+/*! @brief nodes src sends in the round after which prevLow rank bits are known, sorted and unique
+ *
+ * The nodes of the cover of src needed by the receivers, which are the boxes of the ranks behind dst,
+ * plus the cover nodes that the receivers need or compute from an ancestor. The cover is the maximal tree nodes of the
+ * aligned block of 2^prevLow ranks of src.
+ */
 template<class KeyType, class T>
 std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                                        int src, int prevMask, std::span<const IBox> receivers, float invThetaEff,
-                                        T tol, const Box<T>& box)
+                                        int src, int prevLow, std::span<const IBox> receivers, float invThetaEff, T tol,
+                                        const Box<T>& box)
 {
-    auto cover = coverNodes(tree, assignment, src, prevMask);
+    int     firstRank  = src & ~((1 << prevLow) - 1);
+    KeyType coverStart = assignment[firstRank];
+    KeyType coverEnd   = assignment[firstRank + (1 << prevLow)];
+    int     level      = 0;
+    while (nodeRange<KeyType>(level) > coverEnd - coverStart)
+    {
+        ++level;
+    }
 
-    // descend while the node fails for some receiver
+    // cover of src in this round, the nodes it knows
+    std::vector<TreeNodeIndex> cover;
+    for (KeyType key = coverStart; key < coverEnd; key += nodeRange<KeyType>(level))
+    {
+        cover.push_back(locateNode(encodePlaceholderBit(key, 3 * level), tree.prefixes, tree.levelRange));
+    }
+
+    // descend while the node fails for some rank behind dst
     std::vector<TreeNodeIndex> nodes, stack = cover;
     while (!stack.empty())
     {
@@ -279,9 +214,38 @@ std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const Sf
     return nodes;
 }
 
-/*! @brief send, receive and compute lists of one rank, grouped by phase
+/*! @brief internal nodes rank computes in the round that ends with low known bits, deepest first
  *
- * Phase 0 is the local upsweep, phase 1 the node block and phase t + 1 network round t.
+ * These are the nodes inside the aligned block of 2^low ranks of rank that are larger than the block of 2^prevLow
+ * ranks and needed by the receivers or implied by a needed ancestor. The root is never needed.
+ */
+template<class KeyType, class T>
+std::vector<TreeNodeIndex> computeNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
+                                        int rank, int prevLow, int low, std::span<const IBox> receivers,
+                                        float invThetaEff, T tol, const Box<T>& box)
+{
+    int     firstRank  = rank & ~((1 << low) - 1);
+    KeyType blockStart = assignment[firstRank];
+    KeyType blockEnd   = assignment[firstRank + (1 << low)];
+    KeyType prevRange  = (assignment[1] - assignment[0]) << prevLow;
+
+    std::vector<TreeNodeIndex> nodes;
+    for (int level = maxTreeLevel<KeyType>{}; level >= 1; --level)
+    {
+        KeyType range = nodeRange<KeyType>(level);
+        if (range <= prevRange || range > blockEnd - blockStart) { continue; }
+        for (KeyType key = blockStart; key < blockEnd; key += range)
+        {
+            TreeNodeIndex i = locateNode(encodePlaceholderBit(key, 3 * level), tree.prefixes, tree.levelRange);
+            if (covered(tree.prefixes[i], false, receivers, invThetaEff, tol, box)) { nodes.push_back(i); }
+        }
+    }
+    return nodes;
+}
+
+/*! @brief send, receive and compute lists of one rank, grouped by round
+ *
+ * Round 0 is the node block, round t the network round t.
  */
 template<class Exec>
 struct SweepLists
@@ -289,37 +253,30 @@ struct SweepLists
     template<class T>
     using AccVector = std::conditional_t<execution::HaveGpu<Exec>{}, DeviceVector<T>, std::vector<T>>;
 
-    std::vector<int>           sendPeers, recvPeers; // peer rank of each message, all phases
+    std::vector<int>           sendPeers, recvPeers; // peer rank of each message, all rounds
     std::vector<TreeNodeIndex> sendDispl, recvDispl; // range of each message in sendIdx or recvIdx, numMsgs + 1 entries
-    std::vector<TreeNodeIndex> sendOffsets, recvOffsets; // first message of each phase, numPhases + 1 entries
+    std::vector<TreeNodeIndex> sendOffsets, recvOffsets; // first message of each round, numRounds + 1 entries
     AccVector<TreeNodeIndex>   sendIdx, recvIdx;         // node indices of all messages
-    std::vector<TreeNodeIndex> computeOffsets;           // first compute node of each phase, numPhases + 1 entries
-    AccVector<TreeNodeIndex>   computeIdx;               // parents computed at the end of each phase
+    std::vector<TreeNodeIndex> computeOffsets;           // first compute node of each round, numRounds + 1 entries
+    AccVector<TreeNodeIndex>   computeIdx;               // parents computed at the end of each round
     AccVector<int>             getPeerIdx; // node peer position of each node of the node block, aligned with recvIdx
 };
 
-/*! @brief node relay lists of myRank, requires P a power of two
+/*! @brief relay shuffle lists of myRank
  *
- * Phase 0 is the local upsweep, phase 1 the node block (round 0) and phase t + 1 network round t.
+ * Assumes P a power of two, 1, 2 or 4 leaves per rank, equal SFC segments, and the ranks of a node as the aligned block
+ * of the lowest 2^nodeBits ranks, with the same nodeBits on every node. Nodes of one rank (nodeBits 0) are the plain
+ * rank relay.
  *
- * @param[in] masks      rank bits known after each round, the first one is nodeMask(nodePeers, myRank)
- * @param[in] nodePeers  ranks of the node of myRank, ascending
+ * @param[in] bits  rank bits known after each round from roundBits, bits[0] is the node bits
  */
 template<class Exec, class KeyType, class T>
 SweepLists<Exec> createSweepLists(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                                  std::span<const int> masks, std::span<const int> nodePeers, float invThetaEff, T tol,
-                                  const Box<T>& box, int myRank)
+                                  std::span<const int> bits, float invThetaEff, T tol, const Box<T>& box, int myRank)
 {
-    // tree nodes cover aligned blocks of ranks only with a power of two of equal SFC segments
-    int  numRanks = assignment.numRanks();
-    bool equal    = std::has_single_bit(unsigned(numRanks));
-    for (int r = 0; r < numRanks; ++r)
-    {
-        equal = equal && assignment[r] == KeyType(r) * (nodeRange<KeyType>(0) / KeyType(numRanks));
-    }
-    if (!equal) { throw std::runtime_error("the sweep needs a power of two of ranks with equal SFC segments"); }
-    int numPeers = nodePeers.size();
-    int myPos    = int(std::ranges::lower_bound(nodePeers, myRank) - nodePeers.begin());
+    int nodeBits = bits[0];
+    int numPeers = 1 << nodeBits;
+    int myPos    = myRank & (numPeers - 1);
 
     SweepLists<Exec> lists;
     lists.sendOffsets = lists.recvOffsets = lists.computeOffsets = lists.sendDispl = lists.recvDispl = {0};
@@ -328,33 +285,27 @@ SweepLists<Exec> createSweepLists(OctreeView<const KeyType> tree, const SfcAssig
     std::vector<TreeNodeIndex> sendIdx, recvIdx, computeIdx;
     std::vector<int>           getPeerIdx;
 
-    // phase 0 is the local upsweep
-    computeIdx =
-        computeNodes(tree, assignment, masks, -1, myRank, receiverBoxes(assignment, myRank, 0), invThetaEff, tol, box);
-    lists.sendOffsets.push_back(0);
-    lists.recvOffsets.push_back(0);
-    lists.computeOffsets.push_back(computeIdx.size());
-
-    // round 0 is the node block, the node peers load its nodes directly, so it has receive lists only
-    for (int t = 0; t < int(masks.size()); ++t)
+    for (int t = 0; t < int(bits.size()); ++t)
     {
-        // partners differ from myRank only in the new bits of this round
-        int  prevMask    = t > 0 ? masks[t - 1] : 0;
-        int  fresh       = masks[t] & ~prevMask;
-        int  recvMask    = masks[t] & ~masks[0];
-        auto myReceivers = receiverBoxes(assignment, myRank, recvMask);
+        // partners differ from myRank only in the rank bits of this round, round 0 is the node block
+        int prevLow = t > 0 ? bits[t - 1] : 0;
+        int low     = bits[t];
+        int group   = (1 << low) - (1 << prevLow);
+        int base    = myRank & ~group;
 
-        // node peer p handles the partners p, p + numPeers, ... and puts the received nodes into all node peers.
-        // Partners have the same node position since they differ only outside the node mask.
-        int k = 0;
-        for (unsigned j = fresh & -fresh; j != 0; j = (j - fresh) & fresh)
+        auto myReceivers = receiverBoxes(assignment, myRank, nodeBits, low);
+
+        for (int peer = base; peer <= (base | group); peer += 1 << prevLow)
         {
-            if (t > 0 && k++ % numPeers != myPos) { continue; }
-            int peer = myRank ^ int(j);
+            if (peer == myRank) { continue; }
+
+            // the handler position follows from the bits in which the pair differs, so both sides agree
+            if (t > 0 && (((peer ^ myRank) >> prevLow) - 1) % numPeers != myPos) { continue; }
+
             if (t > 0)
             {
-                auto sendNodes = messageNodes(tree, assignment, myRank, prevMask,
-                                              receiverBoxes(assignment, peer, recvMask), invThetaEff, tol, box);
+                auto sendNodes = messageNodes(tree, assignment, myRank, prevLow,
+                                              receiverBoxes(assignment, peer, nodeBits, low), invThetaEff, tol, box);
                 if (!sendNodes.empty())
                 {
                     lists.sendPeers.push_back(peer);
@@ -362,23 +313,19 @@ SweepLists<Exec> createSweepLists(OctreeView<const KeyType> tree, const SfcAssig
                     lists.sendDispl.push_back(sendIdx.size());
                 }
             }
-            auto recvNodes = messageNodes(tree, assignment, peer, prevMask, myReceivers, invThetaEff, tol, box);
+            auto recvNodes = messageNodes(tree, assignment, peer, prevLow, myReceivers, invThetaEff, tol, box);
             if (!recvNodes.empty())
             {
                 lists.recvPeers.push_back(peer);
                 recvIdx.insert(recvIdx.end(), recvNodes.begin(), recvNodes.end());
                 lists.recvDispl.push_back(recvIdx.size());
-                if (t == 0)
-                {
-                    int peerPos = int(std::ranges::lower_bound(nodePeers, peer) - nodePeers.begin());
-                    getPeerIdx.insert(getPeerIdx.end(), recvNodes.size(), peerPos);
-                }
+                if (t == 0) { getPeerIdx.insert(getPeerIdx.end(), recvNodes.size(), peer & (numPeers - 1)); }
             }
         }
         lists.sendOffsets.push_back(lists.sendPeers.size());
         lists.recvOffsets.push_back(lists.recvPeers.size());
 
-        auto parents = computeNodes(tree, assignment, masks, t, myRank, myReceivers, invThetaEff, tol, box);
+        auto parents = computeNodes(tree, assignment, myRank, prevLow, low, myReceivers, invThetaEff, tol, box);
         computeIdx.insert(computeIdx.end(), parents.begin(), parents.end());
         lists.computeOffsets.push_back(computeIdx.size());
     }
@@ -391,11 +338,10 @@ SweepLists<Exec> createSweepLists(OctreeView<const KeyType> tree, const SfcAssig
 
 /*! @brief exchange the needed nodes of this rank round by round and compute the parents in between
  *
- * @param[in]    lists         index arrays and message lists from createSweepLists
- * @param[inout] globQ         values of all global nodes, own leaves set by the caller
- * @param[in]    upsweepNodes  upsweepNodes(nodes, globQ) sets the nodes from their children,
- *                             on GPUs a third argument true syncs with the node peers first
- * @param[inout] node          node peers on GPUs, unused on CPUs
+ * @param[inout] globQ           values of all global nodes, own leaves set by the caller
+ * @param[in]    upsweepNodes    upsweepNodes(nodes, globQ) sets nodes from their children,
+ *                               on GPUs a third argument true syncs with the node peers first
+ * @param[inout] node            node peers on GPUs, unused on CPUs
  */
 template<class Exec, class Q, class UpsweepNodes>
 void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, std::span<Q> sendBuf,
@@ -404,17 +350,10 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
 {
     std::span<const TreeNodeIndex> sendIdx(lists.sendIdx.data(), lists.sendIdx.size());
     std::span<const TreeNodeIndex> recvIdx(lists.recvIdx.data(), lists.recvIdx.size());
-    std::span<const TreeNodeIndex> computeIdx(lists.computeIdx.data(), lists.computeIdx.size());
-
-    int  numPhases = int(lists.sendOffsets.size()) - 1;
-    auto parents   = [&](int phase)
-    {
-        return computeIdx.subspan(lists.computeOffsets[phase],
-                                  lists.computeOffsets[phase + 1] - lists.computeOffsets[phase]);
-    };
+    int                            numRounds = int(lists.sendOffsets.size()) - 1;
 
     // post all receives of the network rounds first, one request per message
-    TreeNodeIndex            netFirst = lists.recvOffsets[2];
+    TreeNodeIndex            netFirst = lists.recvOffsets[1];
     std::vector<MPI_Request> recvRequests, sendRequests;
     for (std::size_t m = netFirst; m < lists.recvPeers.size(); ++m)
     {
@@ -422,26 +361,20 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
                      lists.recvPeers[m], tag, recvRequests, comm);
     }
 
-    upsweepNodes(parents(0), globQ.data());
-
-    // The get waits until the node peers have finished their local upsweep. It reads their ranges, which later puts
-    // do not touch, so it needs no second sync. The node block messages come first in recvIdx.
+    // The get waits until the node peers have set their leaves. It reads their ranges, which later puts do not
+    // touch, so it needs no second sync. The node block messages come first in recvIdx.
     if constexpr (execution::HaveGpu<Exec>{})
     {
         getNodePeers(exec, *node, recvIdx.data(), lists.getPeerIdx.data(), TreeNodeIndex(lists.getPeerIdx.size()),
                      globQ.data());
     }
-    upsweepNodes(parents(1), globQ.data());
-    // without network rounds no later sync keeps the peers from starting the next sweep while this rank still reads
-    if constexpr (execution::HaveGpu<Exec>{})
-    {
-        if (numPhases == 2) { syncNodePeers(exec, *node); }
-    }
+    std::span blockNodes(lists.computeIdx.data(), lists.computeIdx.data() + lists.computeOffsets[1]);
+    upsweepNodes(blockNodes, globQ.data());
 
-    for (int phase = 2; phase < numPhases; ++phase)
+    for (int round = 1; round < numRounds; ++round)
     {
-        // the messages of a phase are contiguous, so one gather and one scatter per phase
-        TreeNodeIndex sendFirst = lists.sendOffsets[phase], sendLast = lists.sendOffsets[phase + 1];
+        // the messages of a round are contiguous, so one gather and one scatter per round
+        TreeNodeIndex sendFirst = lists.sendOffsets[round], sendLast = lists.sendOffsets[round + 1];
         if (sendFirst != sendLast)
         {
             TreeNodeIndex first = lists.sendDispl[sendFirst];
@@ -455,7 +388,7 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
             }
         }
 
-        TreeNodeIndex recvFirst = lists.recvOffsets[phase], recvLast = lists.recvOffsets[phase + 1];
+        TreeNodeIndex recvFirst = lists.recvOffsets[round], recvLast = lists.recvOffsets[round + 1];
         if (recvFirst != recvLast)
         {
             TreeNodeIndex first = lists.recvDispl[recvFirst];
@@ -466,12 +399,26 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
                 // bundles of different partner nodes are disjoint, so the puts need no sync among themselves
                 putNodePeers(exec, *node, recvIdx.data() + first, count, recvBuf.data() + first);
             }
-            else { scatter(exec, recvIdx.subspan(first, count), recvBuf.data() + first, globQ.data()); }
+            else
+            {
+                scatter(exec, recvIdx.subspan(first, count), recvBuf.data() + first, globQ.data());
+            }
         }
 
+        std::span nodes(lists.computeIdx.data() + lists.computeOffsets[round],
+                        lists.computeIdx.data() + lists.computeOffsets[round + 1]);
         // wait until the node peers have put their bundles into this rank
-        if constexpr (execution::HaveGpu<Exec>{}) { upsweepNodes(parents(phase), globQ.data(), true); }
-        else { upsweepNodes(parents(phase), globQ.data()); }
+        if constexpr (execution::HaveGpu<Exec>{}) { upsweepNodes(nodes, globQ.data(), true); }
+        else
+        {
+            upsweepNodes(nodes, globQ.data());
+        }
+    }
+
+    // without network rounds no later sync keeps the peers from starting the next sweep while this rank still reads
+    if constexpr (execution::HaveGpu<Exec>{})
+    {
+        if (numRounds == 1) { syncNodePeers(exec, *node); }
     }
 
     // the last scatter must finish before the next sweep receives into recvBuf

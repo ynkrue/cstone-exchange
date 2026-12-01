@@ -128,10 +128,9 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
     MPI_Barrier(MPI_COMM_WORLD);
     double start = MPI_Wtime();
     // without node peers every rank is its own node
-    auto peers    = nodePeers.empty() ? std::span<const int>(&rank, 1) : nodePeers;
-    int  unitMask = nodeMask(peers, rank);
-    auto masks    = unitMask ? roundMasks(numRanks, unitMask) : levelMasks(numRanks, hostTree.numLeafNodes / numRanks);
-    auto lists = createSweepLists<Exec, KeyType>(hostTree, assignment, masks, peers, invThetaEff, tol, box, rank);
+    int    nodeBits  = nodePeers.empty() ? 0 : nodeBits(nodePeers, rank);
+    auto   bits      = roundBits(numRanks, nodeBits, hostTree.numLeafNodes / numRanks);
+    auto   lists     = createSweepLists<Exec, KeyType>(hostTree, assignment, bits, invThetaEff, tol, box, rank);
     double setupTime = MPI_Wtime() - start;
 
     // on GPUs globQ is NVSHMEM memory that the node peers reach
@@ -241,14 +240,15 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
     {
         std::printf("tree: P %d, %d leaves, %d leaves/rank, Q %zu B, theta 1.1, tol %g, periodic box\n", numRanks,
                     hostTree.numLeafNodes, numLeaves, sizeof(Q), tol);
-        std::printf("round masks: ");
-        for (std::size_t t = 0; t < masks.size(); ++t)
+        std::printf("round bits: ");
+        for (std::size_t t = 0; t < bits.size(); ++t)
         {
-            std::printf(t ? " %x" : "%x", masks[t]);
+            std::printf(t ? " %d" : "%d", bits[t]);
         }
         std::printf("\n");
         std::printf("p2p setup [ms]: %.3f\n", setupTime * 1e3);
-        std::printf("far nodes, send msgs, recv msgs, sent values (max / mean): %ld / %.1f, %ld / %.1f, %ld / %.1f, %ld / %.1f\n",
+        std::printf("far nodes, send msgs, recv msgs, sent values (max / mean): %ld / %.1f, %ld / %.1f, %ld / %.1f, "
+                    "%ld / %.1f\n",
                     maxCounts[0], double(sumCounts[0]) / numRanks, maxCounts[1], double(sumCounts[1]) / numRanks,
                     maxCounts[2], double(sumCounts[2]) / numRanks, maxCounts[3], double(sumCounts[3]) / numRanks);
         std::printf("step | allgather max [ms] | mean [ms] | median [ms] | p2p max [ms] | mean [ms] | median [ms]\n");
