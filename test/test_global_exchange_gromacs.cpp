@@ -7,6 +7,20 @@
 #include "gromacs_fixture.hpp"
 #include "global_exchange.hpp"
 
+template<class Q>
+struct UpsweepNodesCpu
+{
+    const cstone::TreeNodeIndex* childOffsets;
+
+    void operator()(std::span<const cstone::TreeNodeIndex> nodes, Q* quantities) const
+    {
+        for (cstone::TreeNodeIndex node : nodes)
+        {
+            quantities[node] = cstone::SumCombination<Q>{}(node, childOffsets[node], quantities);
+        }
+    }
+};
+
 int main(int argc, char** argv)
 {
     using Key = unsigned;
@@ -14,36 +28,33 @@ int main(int argc, char** argv)
     using cstone::TreeNodeIndex;
 
     MPI_Init(&argc, &argv);
-    int rank, numRanks;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    int myRank, numRanks;
+    MPI_Comm_rank(MPI_COMM_WORLD, &myRank);
     MPI_Comm_size(MPI_COMM_WORLD, &numRanks);
 
-    auto upsweep = [](std::span<const TreeNodeIndex> ranges, const TreeNodeIndex* children, Q* values)
-    { cstone::upsweep(ranges, children, values, cstone::SumCombination<Q>{}); };
-    auto upsweepNodes = [](std::span<const TreeNodeIndex> nodes, const TreeNodeIndex* children, Q* values)
-    {
-        for (TreeNodeIndex node : nodes)
-        {
-            values[node] = cstone::SumCombination<Q>{}(node, children[node], values);
-        }
-    };
+    auto upsweepFunction =
+        [](std::span<const TreeNodeIndex> levelOffset, const TreeNodeIndex* childOffsets, Q* quantities)
+    { cstone::upsweep(levelOffset, childOffsets, quantities, cstone::SumCombination<Q>{}); };
 
     const int steps  = argc > 1 ? std::atoi(argv[1]) : 10;
     int       status = EXIT_FAILURE;
     try
     {
-        std::vector<Key> leaves;
-        auto             assignment = global_sweep::makeEqualSegmentTree(numRanks, leaves);
-        cstone::OctreeData<Key, cstone::execution::Cpu> tree;
-        tree.resize(cstone::nNodes(leaves));
-        cstone::updateInternalTree<Key>(leaves, tree.data());
+        std::vector<Key> globalLeaves;
+        auto             assignment = global_sweep::makeEqualSegmentTree(numRanks, globalLeaves);
+        cstone::OctreeData<Key, cstone::execution::Cpu> gOctree;
+        gOctree.resize(cstone::nNodes(globalLeaves));
+        cstone::updateInternalTree<Key>(globalLeaves, gOctree.data());
 
-        status = global_sweep::testGlobalExchange<Q>(cstone::execution::cpu, tree.cdata(), std::span<const Key>(leaves),
-                                                     assignment, upsweep, upsweepNodes, steps, MPI_COMM_WORLD);
+        auto gOctreeView   = gOctree.cdata();
+        gOctreeView.leaves = globalLeaves.data();
+        status             = global_sweep::testGlobalExchange<std::vector, Q>(
+            cstone::execution::cpu, gOctreeView, gOctreeView, assignment, upsweepFunction,
+            UpsweepNodesCpu<Q>{gOctreeView.childOffsets}, steps, MPI_COMM_WORLD);
     }
     catch (const std::logic_error& error)
     {
-        if (rank == 0) { std::fprintf(stderr, "%s\n", error.what()); }
+        if (myRank == 0) { std::fprintf(stderr, "%s\n", error.what()); }
     }
     MPI_Finalize();
     return status;
