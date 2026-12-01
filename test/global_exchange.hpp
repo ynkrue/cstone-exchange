@@ -14,6 +14,7 @@
  *
  * Checks the values of the far nodes marked by markMacs and times the level round schedule.
  */
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -34,21 +35,6 @@
 
 using namespace global_sweep;
 using Q = util::array<double, 98>;
-
-//! @brief stand-in for the multipole combination, sum of the 8 children
-struct CombineSum
-{
-    template<class T>
-    HOST_DEVICE_FUN T operator()(TreeNodeIndex /*nodeIdx*/, TreeNodeIndex c, const T* q) const
-    {
-        T sum = q[c];
-        for (int k = 1; k < 8; ++k)
-        {
-            sum += q[c + k];
-        }
-        return sum;
-    }
-};
 
 //! @brief copy the host tree into the execution space, stands in for buildOctreeGpu in GROMACS DomainFixed
 template<class Exec, class KeyType>
@@ -80,9 +66,16 @@ void populate(int step, std::span<T> leafQ)
     }
 }
 
-template<template<class...> class Vector, class Exec, class UpsweepFunction, class UpsweepNodes>
-int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes upsweepNodes, int rank, int numRanks,
-                       int steps)
+/*! @brief run the sweep test, the arguments after steps are for GPUs only
+ *
+ * @param[in]    allocGlobQ  allocGlobQ(numNodes) returns the zeroed globQ of this rank, on GPUs also sets node->peerQ
+ * @param[in]    nodePeers   ranks of the node of rank, ascending
+ * @param[inout] node        node peers
+ */
+template<template<class...> class Vector, class Exec, class UpsweepFunction, class UpsweepNodes, class AllocGlobQ>
+int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes upsweepNodes, AllocGlobQ allocGlobQ,
+                       int rank, int numRanks, int steps, std::span<const int> nodePeers = {},
+                       NodePeers<Q>* node = nullptr)
 {
     using KeyType = unsigned;
 
@@ -133,25 +126,32 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
 
     ///! Relay setup
     MPI_Barrier(MPI_COMM_WORLD);
-    double start     = MPI_Wtime();
-    auto   lists     = createSweepLists<KeyType>(hostTree, assignment, invThetaEff, tol, box, rank);
+    double start = MPI_Wtime();
+    // without node peers every rank is its own node
+    int    nodeBits  = nodePeers.empty() ? 0 : nodeBits(nodePeers, rank);
+    auto   bits      = roundBits(numRanks, nodeBits, hostTree.numLeafNodes / numRanks);
+    auto   lists     = createSweepLists<Exec, KeyType>(hostTree, assignment, bits, invThetaEff, tol, box, rank);
     double setupTime = MPI_Wtime() - start;
 
-    Vector<TreeNodeIndex> sendIdx(lists.sendIdx), recvIdx(lists.recvIdx);
-    Vector<Q>             globQ(hostTree.numNodes), sendBuf(lists.sendIdx.size()), recvBuf(lists.recvIdx.size());
-    constexpr int         tag = 0;
+    // on GPUs globQ is NVSHMEM memory that the node peers reach
+    Q*            globQ = allocGlobQ(hostTree.numNodes);
+    Vector<Q>     sendBuf(lists.sendIdx.size()), recvBuf(lists.recvIdx.size());
+    constexpr int tag = 0;
 
     ///! Allgather setup
     Vector<Q> allLeaves(hostTree.numLeafNodes);
     Vector<Q> allQ(hostTree.numNodes);
 
-    auto download = [](const Vector<Q>& v)
+    auto download = [&](const Q* q)
     {
-        if constexpr (execution::HaveGpu<Exec>{}) { return toHost(v); }
-        else
+        if constexpr (execution::HaveGpu<Exec>{})
         {
-            return v;
+            std::vector<Q> h(hostTree.numNodes);
+            memcpyD2HAsync(exec, q, h.size(), h.data());
+            syncGpu(exec);
+            return h;
         }
+        else { return std::vector<Q>(q, q + hostTree.numNodes); }
     };
 
     std::vector<Q>      leafQ(hostTree.numLeafNodes), reference(hostTree.numNodes);
@@ -163,7 +163,7 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
     {
         populate(step, std::span<Q>(leafQ));
         cstone::scatter(hostTree.leafToInternalSpan(), leafQ.data(), reference.data());
-        cstone::upsweep(hostTree.levelRangeSpan(), hostTree.childOffsets, reference.data(), CombineSum{});
+        cstone::upsweep(hostTree.levelRangeSpan(), hostTree.childOffsets, reference.data(), cstone::SumCombination<Q>{});
         Vector<Q> localQ(leafQ.data() + firstLeaf, leafQ.data() + firstLeaf + numLeaves);
         if constexpr (execution::HaveGpu<Exec>{}) { syncGpu(exec); }
 
@@ -177,7 +177,7 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
         allgatherTime[step] = MPI_Wtime() - start;
 
         // check all nodes from Allgather
-        auto fullQ = download(allQ);
+        auto fullQ = download(allQ.data());
         for (TreeNodeIndex i = 0; i < hostTree.numNodes; ++i)
         {
             if (fullQ[i] != reference[i]) { ++allgatherErrors; }
@@ -186,12 +186,11 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
         ///! distributed p2p upsweep
         MPI_Barrier(MPI_COMM_WORLD);
         start = MPI_Wtime();
-        scatter(exec, gOctree.leafToInternalSpan().subspan(firstLeaf, numLeaves), localQ.data(), globQ.data());
+        scatter(exec, gOctree.leafToInternalSpan().subspan(firstLeaf, numLeaves), localQ.data(), globQ);
         globalSweep(
-            exec, lists, {sendIdx.data(), sendIdx.size()}, {recvIdx.data(), recvIdx.size()},
-            std::span<Q>(globQ.data(), globQ.size()), {sendBuf.data(), sendBuf.size()},
-            {recvBuf.data(), recvBuf.size()}, [&](std::span<const TreeNodeIndex> nodes, Q* q)
-            { upsweepNodes(nodes, gOctree.childOffsets, q); }, tag, MPI_COMM_WORLD);
+            exec, lists, std::span<Q>(globQ, hostTree.numNodes), {sendBuf.data(), sendBuf.size()},
+            {recvBuf.data(), recvBuf.size()}, [&](std::span<const TreeNodeIndex> nodes, Q* q, auto... sync)
+            { upsweepNodes(nodes, gOctree.childOffsets, q, sync...); }, tag, MPI_COMM_WORLD, node);
         p2pTime[step] = MPI_Wtime() - start;
 
         // check the far nodes and own leaves of this rank from the p2p sweep
@@ -211,11 +210,12 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
     MPI_Allreduce(MPI_IN_PLACE, &allgatherErrors, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &p2pErrors, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &setupTime, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    // max and sum over ranks of far nodes, send and receive messages
-    long rankCounts[3] = {long(far.size()), long(lists.sendPeers.size()), long(lists.recvPeers.size())};
-    long maxCounts[3], sumCounts[3];
-    MPI_Reduce(rankCounts, maxCounts, 3, MPI_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
-    MPI_Reduce(rankCounts, sumCounts, 3, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    // max and sum over ranks of far nodes, send and receive messages and sent values, printed in one line
+    long rankCounts[4] = {long(far.size()), long(lists.sendPeers.size()), long(lists.recvPeers.size()),
+                          long(lists.sendIdx.size())};
+    long maxCounts[4], sumCounts[4];
+    MPI_Reduce(rankCounts, maxCounts, 4, MPI_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(rankCounts, sumCounts, 4, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     std::vector<double> gatheredTimes(std::size_t(numRanks) * steps), gatheredP2pTimes(std::size_t(numRanks) * steps);
     MPI_Allgather(allgatherTime.data(), steps, MPI_DOUBLE, gatheredTimes.data(), steps, MPI_DOUBLE, MPI_COMM_WORLD);
     MPI_Allgather(p2pTime.data(), steps, MPI_DOUBLE, gatheredP2pTimes.data(), steps, MPI_DOUBLE, MPI_COMM_WORLD);
@@ -240,10 +240,17 @@ int testGlobalExchange(Exec exec, UpsweepFunction upsweepFunction, UpsweepNodes 
     {
         std::printf("tree: P %d, %d leaves, %d leaves/rank, Q %zu B, theta 1.1, tol %g, periodic box\n", numRanks,
                     hostTree.numLeafNodes, numLeaves, sizeof(Q), tol);
+        std::printf("round bits: ");
+        for (std::size_t t = 0; t < bits.size(); ++t)
+        {
+            std::printf(t ? " %d" : "%d", bits[t]);
+        }
+        std::printf("\n");
         std::printf("p2p setup [ms]: %.3f\n", setupTime * 1e3);
-        std::printf("far nodes, send msgs, recv msgs (max / mean): %ld / %.1f, %ld / %.1f, %ld / %.1f\n", maxCounts[0],
-                    double(sumCounts[0]) / numRanks, maxCounts[1], double(sumCounts[1]) / numRanks, maxCounts[2],
-                    double(sumCounts[2]) / numRanks);
+        std::printf("far nodes, send msgs, recv msgs, sent values (max / mean): %ld / %.1f, %ld / %.1f, %ld / %.1f, "
+                    "%ld / %.1f\n",
+                    maxCounts[0], double(sumCounts[0]) / numRanks, maxCounts[1], double(sumCounts[1]) / numRanks,
+                    maxCounts[2], double(sumCounts[2]) / numRanks, maxCounts[3], double(sumCounts[3]) / numRanks);
         std::printf("step | allgather max [ms] | mean [ms] | median [ms] | p2p max [ms] | mean [ms] | median [ms]\n");
         for (int step = 0; step < steps; ++step)
         {

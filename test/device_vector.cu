@@ -7,4 +7,5 @@
 namespace cstone
 {
 template class DeviceVector<util::array<double, 98>>;
+template class DeviceVector<util::array<double, 98>*>;
 }
