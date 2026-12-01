@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <vector>
 #include "cstone/domain/domaindecomp.hpp"
 
