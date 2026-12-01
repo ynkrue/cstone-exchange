@@ -17,14 +17,17 @@
 
 #include <algorithm>
 #include <bit>
-#include <cassert>
-#include <cmath>
+#include <functional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <mpi.h>
 
 #include "cstone/cuda/cuda_utils.hpp"
+#include "cstone/cuda/device_vector.h"
+#include "cstone/execution.hpp"
 #include "cstone/domain/domaindecomp.hpp"
 #include "cstone/primitives/mpi_wrappers.hpp"
 #include "cstone/primitives/primitives_acc.hpp"
@@ -37,6 +40,10 @@ namespace global_sweep
 {
 using namespace cstone;
 
+//! @brief node peers on GPUs, defined in global_sweep_gpu.cuh
+template<class Q>
+struct NodePeers;
+
 /*! @brief true if node prefix fails the min-distance MAC against target, with the squared radius scaled by macScale */
 template<class KeyType, class T>
 bool macFails(KeyType prefix, const IBox& target, float invThetaEff, T macScale, const Box<T>& box)
@@ -46,10 +53,7 @@ bool macFails(KeyType prefix, const IBox& target, float invThetaEff, T macScale,
     return evaluateMacPbc(makeVec3(c), c[3] * macScale, tc, ts, box);
 }
 
-/*! @brief boxes of the ranks that agree with rank in the bits of mask, rank included
- *
- * These are the ranks that get the data of rank after the round, with the unit bits removed from the round mask.
- */
+//! @brief boxes of the ranks that agree with rank in the bits of mask, rank included
 template<class KeyType>
 std::vector<IBox> receiverBoxes(const SfcAssignment<KeyType>& assignment, int rank, int mask)
 {
@@ -65,11 +69,7 @@ std::vector<IBox> receiverBoxes(const SfcAssignment<KeyType>& assignment, int ra
     return boxes;
 }
 
-/*! @brief how many ranks owning leaves of node prefix agree with rank outside the bits of mask
- *
- * Returns 0 for none, 1 for some and 2 for all. The ranks of a node of at least one rank form an aligned
- * power of two block, which holds for equal SFC segments and a power of two number of ranks.
- */
+//! @brief 0, 1 or 2 if none, some or all ranks of node prefix agree with rank outside the bits of mask
 template<class KeyType>
 int knownRanks(const SfcAssignment<KeyType>& assignment, KeyType prefix, int rank, int mask)
 {
@@ -102,18 +102,20 @@ bool needs(KeyType prefix, bool isLeaf, std::span<const IBox> targets, float inv
     return false;
 }
 
-/*! @brief cumulative rank bits known after each round of the level schedule, 3 bits per tree level
+/*! @brief rank bits known after each round of the rank relay, the first mask is 0
  *
- * The first mask is 0, so the node block is empty. 3 bits per round (radix 8) is the time optimum of the rank
- * relay in the LogGP model and coincides with one tree level per round (see .claude/docs/model.md Proposition 2).
- * The first group has the bits that complete the tree level above the nodes of a rank, 3 - log2(leavesPerRank) mod 3,
- * and 3 if that is 0. The last group is truncated. Requires numRanks and leavesPerRank to be powers of two.
+ * Every round adds 3 bits, so a rank has at most 7 partners per round and each round completes one tree level. The
+ * first round adds 3 - log2(leavesPerRank) bits to align the later rounds with the levels.
  */
 inline std::vector<int> levelMasks(int numRanks, int leavesPerRank)
 {
+    if (leavesPerRank != 1 && leavesPerRank != 2 && leavesPerRank != 4)
+    {
+        throw std::runtime_error("the rank relay needs 1, 2 or 4 leaves per rank");
+    }
     int              rankBits = std::countr_zero(unsigned(numRanks));
     std::vector<int> masks{0};
-    for (int bits = 3 - std::countr_zero(unsigned(leavesPerRank)) % 3;; bits += 3)
+    for (int bits = 3 - std::countr_zero(unsigned(leavesPerRank));; bits += 3)
     {
         masks.push_back((1 << std::min(bits, rankBits)) - 1);
         if (bits >= rankBits) { break; }
@@ -121,11 +123,10 @@ inline std::vector<int> levelMasks(int numRanks, int leavesPerRank)
     return masks;
 }
 
-/*! @brief cumulative rank bits known after each round for units of ranks that exchange first
+/*! @brief rank bits known after each round of the node relay, the first mask is unitMask
  *
- * The first mask is unitMask. The other rank bits follow lowest first in as few rounds as the radix allows, with
- * group sizes as equal as possible, larger groups first. A rank talks to 8 partners per round and unit rank at
- * most, which meets the round bound at P 4096 with 4 ranks per node (see .claude/docs/model.md Proposition 3).
+ * The other bits follow lowest first, spread evenly over the fewest rounds of at most 3 + popcount(unitMask) bits.
+ * With 4 ranks per node that is up to 31 partner nodes per round, about 8 per rank, as many as in the rank relay.
  */
 inline std::vector<int> roundMasks(int numRanks, int unitMask)
 {
@@ -135,10 +136,10 @@ inline std::vector<int> roundMasks(int numRanks, int unitMask)
     int numRounds = (numBits + maxBits - 1) / maxBits;
 
     std::vector<int> masks{unitMask};
-    for (int g = 0; g < numRounds; ++g)
+    for (int r = 0; r < numRounds; ++r)
     {
         int mask = masks.back();
-        for (int b = 0; b < numBits / numRounds + (g < numBits % numRounds ? 1 : 0); ++b)
+        for (int b = 0; b < numBits / numRounds + (r < numBits % numRounds ? 1 : 0); ++b)
         {
             mask |= rest & -rest;
             rest &= rest - 1;
@@ -148,26 +149,24 @@ inline std::vector<int> roundMasks(int numRanks, int unitMask)
     return masks;
 }
 
-/*! @brief rank bits that differ within the node of rank, from the ranks of nodeComm in the SFC communicator
+/*! @brief rank bits that differ within the node of rank, throws if the node is not an aligned block of ranks
  *
- * Throws if the ranks of the node are not the 1 << popcount(mask) ranks that agree with rank outside the mask.
+ * The ranks of the node must be exactly the ranks that agree with rank outside the mask. All nodes must give the same
+ * mask, otherwise the ranks compute different schedules. The job layout ensures this with the same number of ranks on
+ * every node, placed in blocks.
  */
-inline int nodeMask(int rank, MPI_Comm nodeComm)
+inline int nodeMask(std::span<const int> nodePeers, int rank)
 {
-    int size;
-    MPI_Comm_size(nodeComm, &size);
-    std::vector<int> ranks(size);
-    mpiAllgather(&rank, ranks.data(), 1, nodeComm);
-
     int mask = 0;
-    for (int r : ranks)
+    for (int r : nodePeers)
     {
         mask |= r ^ rank;
     }
-    // the ranks are distinct and agree with rank outside the mask, so they are the whole block if the size matches
-    if (size != 1 << std::popcount(unsigned(mask)))
+    bool ascending = std::ranges::adjacent_find(nodePeers, std::greater_equal{}) == nodePeers.end();
+    bool contained = std::ranges::binary_search(nodePeers, rank);
+    if (!ascending || !contained || int(nodePeers.size()) != 1 << std::popcount(unsigned(mask)))
     {
-        throw std::runtime_error("ranks of the node are not a subset block of the SFC ranks");
+        throw std::runtime_error("the ranks of the node are not an aligned block of SFC ranks");
     }
     return mask;
 }
@@ -210,12 +209,7 @@ std::vector<TreeNodeIndex> coverNodes(OctreeView<const KeyType> tree, const SfcA
     return cover;
 }
 
-/*! @brief internal nodes rank computes at the end of round t, deepest first
- *
- * The nodes of the cover of rank with masks[t] that no single partner knows before the round and that are needed
- * by the receivers of rank or implied by a needed ancestor. Round -1 is the local upsweep, it computes the internal
- * nodes inside the range of rank.
- */
+//! @brief internal nodes rank computes at the end of round t, deepest first, round -1 is the local upsweep
 template<class KeyType, class T>
 std::vector<TreeNodeIndex> computeNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
                                         std::span<const int> masks, int t, int rank, std::span<const IBox> receivers,
@@ -246,11 +240,7 @@ std::vector<TreeNodeIndex> computeNodes(OctreeView<const KeyType> tree, const Sf
     return nodes;
 }
 
-/*! @brief nodes src sends to dst in a round, sorted and unique
- *
- * The nodes of the cover of src with prevMask that the receivers of dst need or that are implied by a needed
- * ancestor, plus the descendants of the cover that the receivers need.
- */
+//! @brief nodes in or below the cover of src that the receivers need, plus cover nodes with a needed ancestor
 template<class KeyType, class T>
 std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
                                         int src, int prevMask, std::span<const IBox> receivers, float invThetaEff,
@@ -291,204 +281,168 @@ std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const Sf
 
 /*! @brief send, receive and compute lists of one rank, grouped by phase
  *
- * Phase 0 is the local upsweep, phase 1 the node block, phases 2t and 2t + 1 the network and pool phase of round t.
+ * Phase 0 is the local upsweep, phase 1 the node block and phase t + 1 network round t.
  */
+template<class Exec>
 struct SweepLists
 {
+    template<class T>
+    using AccVector = std::conditional_t<execution::HaveGpu<Exec>{}, DeviceVector<T>, std::vector<T>>;
+
     std::vector<int>           sendPeers, recvPeers; // peer rank of each message, all phases
     std::vector<TreeNodeIndex> sendDispl, recvDispl; // range of each message in sendIdx or recvIdx, numMsgs + 1 entries
     std::vector<TreeNodeIndex> sendOffsets, recvOffsets; // first message of each phase, numPhases + 1 entries
-    std::vector<TreeNodeIndex> sendIdx, recvIdx;         // node indices of all messages
+    AccVector<TreeNodeIndex>   sendIdx, recvIdx;         // node indices of all messages
     std::vector<TreeNodeIndex> computeOffsets;           // first compute node of each phase, numPhases + 1 entries
-    std::vector<TreeNodeIndex> computeIdx;               // parents computed at the end of each phase
+    AccVector<TreeNodeIndex>   computeIdx;               // parents computed at the end of each phase
+    AccVector<int>             getPeerIdx; // node peer position of each node of the node block, aligned with recvIdx
 };
 
-/*! @brief sweep lists of myRank for the cumulative rank bit masks of the rounds, requires P a power of two
+/*! @brief node relay lists of myRank, requires P a power of two
  *
- * The local upsweep comes first. The node block exchanges the needed nodes between the node peers and computes the
- * node parents. Every network round has a handler phase, in which the handler ranks exchange the bundles of the node
- * pairs, and a pool phase, in which the received nodes go to the other node peers and the parents are computed. With
- * nodes of one rank the node block and the pool phases are empty.
+ * Phase 0 is the local upsweep, phase 1 the node block (round 0) and phase t + 1 network round t.
  *
- * @param[in] masks  rank bits known after each round, the last one is P - 1, the first one the node mask
+ * @param[in] masks      rank bits known after each round, the first one is nodeMask(nodePeers, myRank)
+ * @param[in] nodePeers  ranks of the node of myRank, ascending
  */
-template<class KeyType, class T>
-SweepLists createSweepLists(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                            std::span<const int> masks, float invThetaEff, T tol, const Box<T>& box, int myRank)
+template<class Exec, class KeyType, class T>
+SweepLists<Exec> createSweepLists(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
+                                  std::span<const int> masks, std::span<const int> nodePeers, float invThetaEff, T tol,
+                                  const Box<T>& box, int myRank)
 {
-    assert(std::has_single_bit(unsigned(assignment.numRanks())));
+    // tree nodes cover aligned blocks of ranks only with a power of two of equal SFC segments
+    int  numRanks = assignment.numRanks();
+    bool equal    = std::has_single_bit(unsigned(numRanks));
+    for (int r = 0; r < numRanks; ++r)
+    {
+        equal = equal && assignment[r] == KeyType(r) * (nodeRange<KeyType>(0) / KeyType(numRanks));
+    }
+    if (!equal) { throw std::runtime_error("the sweep needs a power of two of ranks with equal SFC segments"); }
+    int numPeers = nodePeers.size();
+    int myPos    = int(std::ranges::lower_bound(nodePeers, myRank) - nodePeers.begin());
 
-    SweepLists lists;
+    SweepLists<Exec> lists;
     lists.sendOffsets = lists.recvOffsets = lists.computeOffsets = lists.sendDispl = lists.recvDispl = {0};
 
-    auto addSend = [&](int peer, const std::vector<TreeNodeIndex>& nodes)
-    {
-        if (nodes.empty()) { return; }
-        lists.sendPeers.push_back(peer);
-        lists.sendIdx.insert(lists.sendIdx.end(), nodes.begin(), nodes.end());
-        lists.sendDispl.push_back(lists.sendIdx.size());
-    };
-    auto addRecv = [&](int peer, const std::vector<TreeNodeIndex>& nodes)
-    {
-        if (nodes.empty()) { return; }
-        lists.recvPeers.push_back(peer);
-        lists.recvIdx.insert(lists.recvIdx.end(), nodes.begin(), nodes.end());
-        lists.recvDispl.push_back(lists.recvIdx.size());
-    };
-    auto endPhase = [&]
-    {
-        lists.sendOffsets.push_back(lists.sendPeers.size());
-        lists.recvOffsets.push_back(lists.recvPeers.size());
-        lists.computeOffsets.push_back(lists.computeIdx.size());
-    };
+    // the index arrays are built on the host and uploaded once at the end
+    std::vector<TreeNodeIndex> sendIdx, recvIdx, computeIdx;
+    std::vector<int>           getPeerIdx;
 
-    // the local upsweep and the node block have all ranks as receivers, so myRank sends the same nodes to all peers
-    auto allReceivers = receiverBoxes(assignment, myRank, 0);
-    lists.computeIdx  = computeNodes(tree, assignment, masks, -1, myRank, allReceivers, invThetaEff, tol, box);
-    endPhase();
+    // phase 0 is the local upsweep
+    computeIdx =
+        computeNodes(tree, assignment, masks, -1, myRank, receiverBoxes(assignment, myRank, 0), invThetaEff, tol, box);
+    lists.sendOffsets.push_back(0);
+    lists.recvOffsets.push_back(0);
+    lists.computeOffsets.push_back(computeIdx.size());
 
-    unsigned unitMask = masks[0];
-    auto     ownNodes = messageNodes(tree, assignment, myRank, 0, allReceivers, invThetaEff, tol, box);
-    for (unsigned j = unitMask & -unitMask; j != 0; j = (j - unitMask) & unitMask)
-    {
-        int peer = myRank ^ int(j);
-        addSend(peer, ownNodes);
-        addRecv(peer, messageNodes(tree, assignment, peer, 0, allReceivers, invThetaEff, tol, box));
-    }
-    auto nodeParents = computeNodes(tree, assignment, masks, 0, myRank, allReceivers, invThetaEff, tol, box);
-    lists.computeIdx.insert(lists.computeIdx.end(), nodeParents.begin(), nodeParents.end());
-    endPhase();
-
-    // the ranks of the node of myRank in ascending order
-    std::vector<int> nodePeers;
-    unsigned         unitSub = 0;
-    do
-    {
-        nodePeers.push_back((myRank & ~unitMask) | int(unitSub));
-        unitSub = (unitSub - unitMask) & unitMask;
-    } while (unitSub != 0);
-    int numNodePeers = int(nodePeers.size());
-    int myPos        = int(std::find(nodePeers.begin(), nodePeers.end(), myRank) - nodePeers.begin());
-
-    for (int t = 1; t < int(masks.size()); ++t)
+    // round 0 is the node block, the node peers load its nodes directly, so it has receive lists only
+    for (int t = 0; t < int(masks.size()); ++t)
     {
         // partners differ from myRank only in the new bits of this round
-        int prevMask = masks[t - 1];
-        int fresh    = masks[t] & ~prevMask;
-        int recvMask = masks[t] & ~masks[0];
-
+        int  prevMask    = t > 0 ? masks[t - 1] : 0;
+        int  fresh       = masks[t] & ~prevMask;
+        int  recvMask    = masks[t] & ~masks[0];
         auto myReceivers = receiverBoxes(assignment, myRank, recvMask);
 
-        // partner offsets of the round, node peer p handles the offsets p, p + numNodePeers, ...
-        std::vector<int> offsets;
+        // node peer p handles the partners p, p + numPeers, ... and puts the received nodes into all node peers.
+        // Partners have the same node position since they differ only outside the node mask.
+        int k = 0;
         for (unsigned j = fresh & -fresh; j != 0; j = (j - fresh) & fresh)
         {
-            offsets.push_back(int(j));
-        }
-
-        std::vector<TreeNodeIndex> received;
-        for (std::size_t k = myPos; k < offsets.size(); k += numNodePeers)
-        {
-            int  peer          = myRank ^ offsets[k];
-            auto peerReceivers = receiverBoxes(assignment, peer, recvMask);
-            addSend(peer, messageNodes(tree, assignment, myRank, prevMask, peerReceivers, invThetaEff, tol, box));
-            auto recvNodes = messageNodes(tree, assignment, peer, prevMask, myReceivers, invThetaEff, tol, box);
-            addRecv(peer, recvNodes);
-            received.insert(received.end(), recvNodes.begin(), recvNodes.end());
-        }
-        endPhase();
-
-        // the handlers pool the bundles of the node pairs to the other node peers
-        std::sort(received.begin(), received.end());
-        received.erase(std::unique(received.begin(), received.end()), received.end());
-        for (int p = 0; p < numNodePeers; ++p)
-        {
-            if (p == myPos) { continue; }
-            std::vector<TreeNodeIndex> pooled;
-            for (std::size_t k = p; k < offsets.size(); k += numNodePeers)
+            if (t > 0 && k++ % numPeers != myPos) { continue; }
+            int peer = myRank ^ int(j);
+            if (t > 0)
             {
-                auto nodes = messageNodes(tree, assignment, nodePeers[p] ^ offsets[k], prevMask, myReceivers,
-                                          invThetaEff, tol, box);
-                pooled.insert(pooled.end(), nodes.begin(), nodes.end());
+                auto sendNodes = messageNodes(tree, assignment, myRank, prevMask,
+                                              receiverBoxes(assignment, peer, recvMask), invThetaEff, tol, box);
+                if (!sendNodes.empty())
+                {
+                    lists.sendPeers.push_back(peer);
+                    sendIdx.insert(sendIdx.end(), sendNodes.begin(), sendNodes.end());
+                    lists.sendDispl.push_back(sendIdx.size());
+                }
             }
-            std::sort(pooled.begin(), pooled.end());
-            pooled.erase(std::unique(pooled.begin(), pooled.end()), pooled.end());
-            addSend(nodePeers[p], received);
-            addRecv(nodePeers[p], pooled);
+            auto recvNodes = messageNodes(tree, assignment, peer, prevMask, myReceivers, invThetaEff, tol, box);
+            if (!recvNodes.empty())
+            {
+                lists.recvPeers.push_back(peer);
+                recvIdx.insert(recvIdx.end(), recvNodes.begin(), recvNodes.end());
+                lists.recvDispl.push_back(recvIdx.size());
+                if (t == 0)
+                {
+                    int peerPos = int(std::ranges::lower_bound(nodePeers, peer) - nodePeers.begin());
+                    getPeerIdx.insert(getPeerIdx.end(), recvNodes.size(), peerPos);
+                }
+            }
         }
+        lists.sendOffsets.push_back(lists.sendPeers.size());
+        lists.recvOffsets.push_back(lists.recvPeers.size());
+
         auto parents = computeNodes(tree, assignment, masks, t, myRank, myReceivers, invThetaEff, tol, box);
-        lists.computeIdx.insert(lists.computeIdx.end(), parents.begin(), parents.end());
-        endPhase();
+        computeIdx.insert(computeIdx.end(), parents.begin(), parents.end());
+        lists.computeOffsets.push_back(computeIdx.size());
     }
+    lists.sendIdx    = std::move(sendIdx);
+    lists.recvIdx    = std::move(recvIdx);
+    lists.computeIdx = std::move(computeIdx);
+    lists.getPeerIdx = std::move(getPeerIdx);
     return lists;
 }
 
 /*! @brief exchange the needed nodes of this rank round by round and compute the parents in between
  *
- * The sweep starts with the local upsweep. With direct node peers the node block then syncs once, pulls the needed
- * nodes from the node peers and computes the node parents. Every network round has a handler phase that sends the
- * bundles between node pairs and scatters them into all node peers, and a pool phase whose sync is fused into the
- * parent computation. Without direct node peers every phase after the local upsweep goes through MPI.
- *
- * @param[inout] globQ             values of all global nodes, own leaves set by the caller
- * @param[in]    upsweepNodes      upsweepNodes(nodes, globQ, syncFirst) sets nodes from their children, if syncFirst
- *                                 it first waits until all node peers have finished the scatters of the phase, also
- *                                 for empty nodes
- * @param[in]    direct            true if the node peers are reachable by direct access
- * @param[in]    pullNodePeers     pullNodePeers(peers, displ, nodes) waits until the own range of all node peers is
- *                                 final, then writes globQ[n] of peers[i] into globQ[n] of this rank for n in
- *                                 nodes[displ[i], displ[i+1])
- * @param[in]    scatterNodePeers  scatterNodePeers(nodes, values) writes values[i] into globQ[nodes[i]] of all node
- *                                 peers and this rank
+ * @param[in]    lists         index arrays and message lists from createSweepLists
+ * @param[inout] globQ         values of all global nodes, own leaves set by the caller
+ * @param[in]    upsweepNodes  upsweepNodes(nodes, globQ) sets the nodes from their children,
+ *                             on GPUs a third argument true syncs with the node peers first
+ * @param[inout] node          node peers on GPUs, unused on CPUs
  */
-template<class Exec, class Q, class UpsweepNodes, class PullNodePeers, class ScatterNodePeers>
-void globalSweep(Exec exec, const SweepLists& lists, std::span<const TreeNodeIndex> sendIdx,
-                 std::span<const TreeNodeIndex> recvIdx, std::span<Q> globQ, std::span<Q> sendBuf, std::span<Q> recvBuf,
-                 UpsweepNodes&& upsweepNodes, bool direct, PullNodePeers&& pullNodePeers,
-                 ScatterNodePeers&& scatterNodePeers, int tag, MPI_Comm comm)
+template<class Exec, class Q, class UpsweepNodes>
+void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, std::span<Q> sendBuf,
+                 std::span<Q> recvBuf, UpsweepNodes&& upsweepNodes, int tag, MPI_Comm comm,
+                 NodePeers<Q>* node = nullptr)
 {
+    std::span<const TreeNodeIndex> sendIdx(lists.sendIdx.data(), lists.sendIdx.size());
+    std::span<const TreeNodeIndex> recvIdx(lists.recvIdx.data(), lists.recvIdx.size());
+    std::span<const TreeNodeIndex> computeIdx(lists.computeIdx.data(), lists.computeIdx.size());
+
     int  numPhases = int(lists.sendOffsets.size()) - 1;
     auto parents   = [&](int phase)
     {
-        return std::span(lists.computeIdx.data() + lists.computeOffsets[phase],
-                         lists.computeIdx.data() + lists.computeOffsets[phase + 1]);
+        return computeIdx.subspan(lists.computeOffsets[phase],
+                                  lists.computeOffsets[phase + 1] - lists.computeOffsets[phase]);
     };
 
-    // post all receives first, one request per message, none for the node block and pool phases of direct peers
+    // post all receives of the network rounds first, one request per message
+    TreeNodeIndex            netFirst = lists.recvOffsets[2];
     std::vector<MPI_Request> recvRequests, sendRequests;
-    for (int phase = 0; phase < numPhases; ++phase)
+    for (std::size_t m = netFirst; m < lists.recvPeers.size(); ++m)
     {
-        for (TreeNodeIndex m = lists.recvOffsets[phase]; m < lists.recvOffsets[phase + 1]; ++m)
-        {
-            if (direct && phase % 2) { recvRequests.push_back(MPI_REQUEST_NULL); }
-            else
-            {
-                mpiRecvAsync(recvBuf.data() + lists.recvDispl[m], lists.recvDispl[m + 1] - lists.recvDispl[m],
-                             lists.recvPeers[m], tag, recvRequests, comm);
-            }
-        }
+        mpiRecvAsync(recvBuf.data() + lists.recvDispl[m], lists.recvDispl[m + 1] - lists.recvDispl[m],
+                     lists.recvPeers[m], tag, recvRequests, comm);
     }
 
-    upsweepNodes(parents(0), globQ.data(), false);
+    upsweepNodes(parents(0), globQ.data());
 
-    if (direct)
+    // The get waits until the node peers have finished their local upsweep. It reads their ranges, which later puts
+    // do not touch, so it needs no second sync. The node block messages come first in recvIdx.
+    if constexpr (execution::HaveGpu<Exec>{})
     {
-        // the pulled nodes lie in the ranges of the peers and are final after the sync, later scatters write outside
-        // them, and the next step starts after the last sync of this one, so the pull needs no second sync
-        TreeNodeIndex first = lists.recvOffsets[1], last = lists.recvOffsets[2];
-        pullNodePeers(std::span(lists.recvPeers).subspan(first, last - first),
-                      std::span(lists.recvDispl).subspan(first, last - first + 1), recvIdx);
-        upsweepNodes(parents(1), globQ.data(), false);
+        getNodePeers(exec, *node, recvIdx.data(), lists.getPeerIdx.data(), TreeNodeIndex(lists.getPeerIdx.size()),
+                     globQ.data());
+    }
+    upsweepNodes(parents(1), globQ.data());
+    // without network rounds no later sync keeps the peers from starting the next sweep while this rank still reads
+    if constexpr (execution::HaveGpu<Exec>{})
+    {
+        if (numPhases == 2) { syncNodePeers(exec, *node); }
     }
 
-    // without direct node peers the node block is the first MPI phase
-    for (int phase = direct ? 2 : 1; phase < numPhases; ++phase)
+    for (int phase = 2; phase < numPhases; ++phase)
     {
         // the messages of a phase are contiguous, so one gather and one scatter per phase
-        // with direct node peers the network phase scatters into all node peers, so the pool phase has no messages
-        bool          pool      = direct && phase % 2;
         TreeNodeIndex sendFirst = lists.sendOffsets[phase], sendLast = lists.sendOffsets[phase + 1];
-        if (!pool && sendFirst != sendLast)
+        if (sendFirst != sendLast)
         {
             TreeNodeIndex first = lists.sendDispl[sendFirst];
             TreeNodeIndex count = lists.sendDispl[sendLast] - first;
@@ -502,21 +456,22 @@ void globalSweep(Exec exec, const SweepLists& lists, std::span<const TreeNodeInd
         }
 
         TreeNodeIndex recvFirst = lists.recvOffsets[phase], recvLast = lists.recvOffsets[phase + 1];
-        if (!pool && recvFirst != recvLast)
+        if (recvFirst != recvLast)
         {
             TreeNodeIndex first = lists.recvDispl[recvFirst];
             TreeNodeIndex count = lists.recvDispl[recvLast] - first;
-            MPI_Waitall(recvLast - recvFirst, recvRequests.data() + recvFirst, MPI_STATUSES_IGNORE);
-            if (direct) { scatterNodePeers(recvIdx.subspan(first, count), recvBuf.data() + first); }
-            else
+            MPI_Waitall(recvLast - recvFirst, recvRequests.data() + recvFirst - netFirst, MPI_STATUSES_IGNORE);
+            if constexpr (execution::HaveGpu<Exec>{})
             {
-                scatter(exec, recvIdx.subspan(first, count), recvBuf.data() + first, globQ.data());
+                // bundles of different partner nodes are disjoint, so the puts need no sync among themselves
+                putNodePeers(exec, *node, recvIdx.data() + first, count, recvBuf.data() + first);
             }
+            else { scatter(exec, recvIdx.subspan(first, count), recvBuf.data() + first, globQ.data()); }
         }
 
-        // bundles of different partner nodes are disjoint and none lies in the known block of the own node, which
-        // the node peers gather from, so the scatters need no sync before the one of the pool phase
-        upsweepNodes(parents(phase), globQ.data(), pool);
+        // wait until the node peers have put their bundles into this rank
+        if constexpr (execution::HaveGpu<Exec>{}) { upsweepNodes(parents(phase), globQ.data(), true); }
+        else { upsweepNodes(parents(phase), globQ.data()); }
     }
 
     // the last scatter must finish before the next sweep receives into recvBuf

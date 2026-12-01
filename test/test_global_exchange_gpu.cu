@@ -107,7 +107,7 @@ int main(int argc, char** argv)
                 }
             }
         };
-        NodePeers<Q> node{{}, nodePeers, {}, signal};
+        NodePeers<Q> node{{}, nodePeers, signal};
         // with sync the parent kernel first syncs with the node peers, also when the list is empty
         auto upsweepNodes = [&](std::span<const TreeNodeIndex> nodes, const TreeNodeIndex* children, Q* q,
                                 bool sync = false)
@@ -118,9 +118,8 @@ int main(int argc, char** argv)
                                                        node.pes.data(), int(node.pes.size()), count);
             checkGpuErrors(cudaGetLastError());
         };
-        auto initNodePeers = [&](std::size_t numNodes, const std::vector<int>& getPeerIdx)
+        auto allocGlobQ = [&](std::size_t numNodes)
         {
-            node.getPeerIdx = getPeerIdx;
             globQ = static_cast<Q*>(nvshmem_calloc(numNodes, sizeof(Q)));
             std::vector<Q*> peerQ;
             for (int pe : nodePeers)
@@ -132,8 +131,8 @@ int main(int argc, char** argv)
             return globQ;
         };
         int steps = argc > 1 ? std::atoi(argv[1]) : 10;
-        status    = testGlobalExchange<DeviceVector>(exec, upsweepFunction, upsweepNodes, rank, numRanks, steps,
-                                                     nodePeers, &node, initNodePeers);
+        status    = testGlobalExchange<DeviceVector>(exec, upsweepFunction, upsweepNodes, allocGlobQ, rank, numRanks,
+                                                     steps, nodePeers, &node);
     }
     nvshmem_free(globQ);
     nvshmem_free(signal);

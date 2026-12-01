@@ -28,8 +28,15 @@ int main(int argc, char** argv)
             q[n] = cstone::SumCombination<Q>{}(n, children[n], q);
         }
     };
+    std::vector<Q> hostQ;
+    auto           allocGlobQ = [&](std::size_t numNodes)
+    {
+        hostQ.assign(numNodes, Q{});
+        return hostQ.data();
+    };
     int steps  = argc > 1 ? std::atoi(argv[1]) : 10;
-    int status = testGlobalExchange<std::vector>(execution::cpu, upsweepFunction, upsweepNodes, rank, numRanks, steps);
+    int status = testGlobalExchange<std::vector>(execution::cpu, upsweepFunction, upsweepNodes, allocGlobQ, rank,
+                                                 numRanks, steps);
     MPI_Finalize();
     return status;
 }
