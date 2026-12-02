@@ -4,8 +4,7 @@
 
 #include "cstone/util/array.hpp"
 
-#include "gromacs_fixture.hpp"
-#include "test_global_exchange.hpp"
+#include "test_global_exchange_gromacs.hpp"
 
 int main(int argc, char** argv)
 {

@@ -1,5 +1,4 @@
 #include <bit>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -7,8 +6,7 @@
 #include "cstone/cuda/stream_holder.cuh"
 #include "cstone/util/array.hpp"
 
-#include "gromacs_fixture.hpp"
-#include "test_global_exchange.hpp"
+#include "test_global_exchange_gromacs.hpp"
 
 namespace
 {

@@ -70,6 +70,7 @@ RankBoxes<T> rankBoxes(const SfcAssignment<KeyType>& assignment, const Box<T>& b
     for (int r = 0; r < assignment.numRanks(); ++r)
     {
         spanKeys(assignment[r], assignment[r + 1], keys);
+        // slot of the bounding box, set after the span boxes
         IBox bound = sfcIBox(sfcKey(keys[0]), sfcKey(keys[1]));
         rb.boxes.push_back(bound);
         for (std::size_t i = 0; i + 1 < keys.size(); ++i)
@@ -248,9 +249,10 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const
             if (peer != myRank) { peers.push_back(peer); }
         }
 
-        // compute message exchange with all peers
+        // compute message exchange with all peers, with 7 threads (the most peers of a round) in every round because a
+        // changing team size makes OpenMP create threads again
         std::vector<std::vector<TreeNodeIndex>> sendNodes(peers.size()), recvNodes(peers.size());
-#pragma omp parallel for schedule(static) num_threads(std::min(int(peers.size()), omp_get_max_threads()))
+#pragma omp parallel for schedule(static) num_threads(std::min(7, omp_get_max_threads()))
         for (size_t i = 0; i < peers.size(); ++i)
         {
             int  peer       = peers[i];
