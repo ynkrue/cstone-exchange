@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -7,7 +8,7 @@
 #include "cstone/util/array.hpp"
 
 #include "gromacs_fixture.hpp"
-#include "global_exchange.hpp"
+#include "test_global_exchange.hpp"
 
 namespace
 {
@@ -15,13 +16,16 @@ using Q = util::array<double, 98>;
 using cstone::TreeNodeIndex;
 
 constexpr int numComponents = Q{}.size();
+constexpr int numThreads    = std::bit_ceil(unsigned(numComponents));
 
-// Each block sums one parent's children, with one thread per component.
-__global__ void sumParents(TreeNodeIndex first, const TreeNodeIndex* childOffsets, Q* quantities)
+// Each block sums the children of node first + blockIdx.x, or of nodes[blockIdx.x] if nodes is given, one thread per
+// component.
+__global__ void sumParents(TreeNodeIndex first, const TreeNodeIndex* nodes, const TreeNodeIndex* childOffsets,
+                           Q* quantities)
 {
-    TreeNodeIndex node       = first + blockIdx.x;
+    TreeNodeIndex node       = nodes ? nodes[blockIdx.x] : first + blockIdx.x;
     TreeNodeIndex firstChild = childOffsets[node];
-    if (firstChild == 0) { return; }
+    if (firstChild == 0 || threadIdx.x >= numComponents) { return; }
 
     const double* childQuantities = reinterpret_cast<const double*>(quantities);
     double        sum             = 0;
@@ -76,7 +80,8 @@ int main(int argc, char** argv)
                 auto numNodes = levelOffset[level + 1] - levelOffset[level];
                 if (numNodes > 0)
                 {
-                    sumParents<<<numNodes, numComponents, 0, exec>>>(levelOffset[level], childOffsets, quantities);
+                    sumParents<<<numNodes, numThreads, 0, exec>>>(levelOffset[level], nullptr, childOffsets,
+                                                                  quantities);
                     checkGpuErrors(cudaGetLastError());
                 }
             }
@@ -84,11 +89,9 @@ int main(int argc, char** argv)
         auto upsweepNodes =
             [exec, childOffsets = gOctreeAccView.childOffsets](std::span<const TreeNodeIndex> nodes, Q* quantities)
         {
-            for (TreeNodeIndex node : nodes)
-            {
-                sumParents<<<1, numComponents, 0, exec>>>(node, childOffsets, quantities);
-                checkGpuErrors(cudaGetLastError());
-            }
+            if (nodes.empty()) { return; }
+            sumParents<<<nodes.size(), numThreads, 0, exec>>>(0, nodes.data(), childOffsets, quantities);
+            checkGpuErrors(cudaGetLastError());
         };
         status = global_sweep::testGlobalExchange<cstone::DeviceVector, Q>(
             exec, gOctreeView, gOctreeAccView, assignment, upsweepFunction, upsweepNodes, steps, MPI_COMM_WORLD);

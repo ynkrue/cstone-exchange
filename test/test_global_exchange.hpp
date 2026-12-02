@@ -16,8 +16,8 @@ namespace global_sweep
 // Compare the sweep with Allgather and a full upsweep.
 template<template<class...> class Vector, class Q, class Exec, class Key, class UpsweepFunction, class UpsweepNodes>
 int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone::OctreeView<const Key> gOctreeAcc,
-                       const cstone::SfcAssignment<Key>& assignment,
-                       UpsweepFunction upsweepFunction, UpsweepNodes upsweepNodes, int steps, MPI_Comm comm)
+                       const cstone::SfcAssignment<Key>& assignment, UpsweepFunction upsweepFunction,
+                       UpsweepNodes upsweepNodes, int steps, MPI_Comm comm)
 {
     if (steps <= 0) { throw std::invalid_argument("The step count must be positive"); }
 
@@ -27,10 +27,9 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     const auto firstLeaf = assignment.treeOffsetsConst()[myRank];
 
     const cstone::Box<double> box(0, 1, cstone::BoundaryType::periodic);
-    const float               invTheta  = cstone::invThetaMinMac(1.1f);
-    constexpr double          tolerance = 1e-4;
+    const float               invTheta = cstone::invThetaMinMac(1.1f);
 
-    // MAC centers for the sweep lists and the markMacs check
+    // MAC centers for the sweep lists and the markMacs for correctness check
     std::vector<cstone::Vec4<double>> macCenters(gOctree.numNodes);
     for (cstone::TreeNodeIndex i = 0; i < gOctree.numNodes; ++i)
     {
@@ -42,7 +41,6 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
 
     const auto                         ownedLeaves = gOctree.leafToInternalSpan().subspan(firstLeaf, leafCount);
     std::vector<cstone::TreeNodeIndex> checkNodes(ownedLeaves.begin(), ownedLeaves.end());
-    // A far node is outside the local interval and passes the MAC or is a leaf, with a parent that fails.
     for (cstone::TreeNodeIndex i = 1; i < gOctree.numNodes; ++i)
     {
         auto [nodeStart, nodeEnd] = cstone::decodePlaceholderBit2K(gOctree.prefixes[i]);
@@ -56,15 +54,14 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     /// Global Exchange
     MPI_Barrier(comm);
     const double setupStart = MPI_Wtime();
-    const auto lists = createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters),
-                                        box, tolerance, myRank);
-    double     setupTime = MPI_Wtime() - setupStart;
+    const auto   lists =
+        createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters), box, myRank);
+    double setupTime = MPI_Wtime() - setupStart;
 
-    Vector<cstone::TreeNodeIndex> sendIdx(lists.sendIdx), recvIdx(lists.recvIdx);
-    auto ownedLeavesAcc = gOctreeAcc.leafToInternalSpan().subspan(firstLeaf, leafCount);
-    std::vector<Q> localLeaves(leafCount);
-    Vector<Q> gLeafQLoc(leafCount), allgatherLeafQ(gOctree.numLeafNodes), allgatherGlobQ(gOctree.numNodes);
-    Vector<Q> globQ(gOctree.numNodes), sendBuf(sendIdx.size()), recvBuf(recvIdx.size());
+    auto                ownedLeavesAcc = gOctreeAcc.leafToInternalSpan().subspan(firstLeaf, leafCount);
+    std::vector<Q>      localLeaves(leafCount);
+    Vector<Q>           gLeafQLoc(leafCount), allgatherLeafQ(gOctree.numLeafNodes), allgatherGlobQ(gOctree.numNodes);
+    Vector<Q>           globQ(gOctree.numNodes), sendBuf(lists.sendIdx.size()), recvBuf(lists.recvIdx.size());
     std::vector<double> allgatherTime(steps), sweepTime(steps);
     long long           errors = 0;
     constexpr int       tag    = 0;
@@ -93,13 +90,12 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
         MPI_Barrier(comm);
         const double sweepStart = MPI_Wtime();
         cstone::scatter(exec, ownedLeavesAcc, gLeafQLoc.data(), globQ.data());
-        globalSweep(exec, lists, {sendIdx.data(), sendIdx.size()}, {recvIdx.data(), recvIdx.size()},
-                    std::span<Q>(globQ.data(), globQ.size()), {sendBuf.data(), sendBuf.size()},
+        globalSweep(exec, lists, std::span<Q>(globQ.data(), globQ.size()), {sendBuf.data(), sendBuf.size()},
                     {recvBuf.data(), recvBuf.size()}, upsweepNodes, tag, comm);
         sweepTime[step] = MPI_Wtime() - sweepStart;
 
         const auto& allgatherHostQ = cstone::toHost(allgatherGlobQ);
-        const auto& sweepHostQ = cstone::toHost(globQ);
+        const auto& sweepHostQ     = cstone::toHost(globQ);
         for (cstone::TreeNodeIndex i : checkNodes)
         {
             errors += sweepHostQ[i] != allgatherHostQ[i];
@@ -109,29 +105,29 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     MPI_Allreduce(MPI_IN_PLACE, &errors, 1, MPI_LONG_LONG_INT, MPI_SUM, comm);
     int numRanks;
     MPI_Comm_size(comm, &numRanks);
-    const std::size_t          sampleCount = myRank == 0 ? numRanks : 0;
-    std::vector<double>        rankSetupTimes(sampleCount);
-    std::vector<double>        rankAllgatherTimes(sampleCount * steps), rankSweepTimes(sampleCount * steps);
+    const std::size_t   sampleCount = myRank == 0 ? numRanks : 0;
+    std::vector<double> rankSetupTimes(sampleCount);
+    std::vector<double> rankAllgatherTimes(sampleCount * steps), rankSweepTimes(sampleCount * steps);
     MPI_Gather(&setupTime, 1, MPI_DOUBLE, rankSetupTimes.data(), 1, MPI_DOUBLE, 0, comm);
     MPI_Gather(allgatherTime.data(), steps, MPI_DOUBLE, rankAllgatherTimes.data(), steps, MPI_DOUBLE, 0, comm);
     MPI_Gather(sweepTime.data(), steps, MPI_DOUBLE, rankSweepTimes.data(), steps, MPI_DOUBLE, 0, comm);
     if (myRank == 0)
     {
         std::vector<double> samples(numRanks);
-        const auto printTimes = [&](const std::vector<double>& times, int stride, int step)
+        const auto          printTimes = [&](const std::vector<double>& times, int stride, int step)
         {
             for (std::size_t rank = 0; rank < samples.size(); ++rank)
             {
                 samples[rank] = times[rank * stride + step];
             }
             std::sort(samples.begin(), samples.end());
-            const auto middle = samples.size() / 2;
+            const auto   middle = samples.size() / 2;
             const double median = (samples[(samples.size() - 1) / 2] + samples[middle]) / 2;
             std::printf("%.3f / %.3f", samples.back() * 1e3, median * 1e3);
         };
 
-        std::printf("tree: P %d, %d leaves, Q %zu B | sweep setup max / median [ms]: ", numRanks,
-                    gOctree.numLeafNodes, sizeof(Q));
+        std::printf("tree: P %d, %d leaves, Q %zu B | sweep setup max / median [ms]: ", numRanks, gOctree.numLeafNodes,
+                    sizeof(Q));
         printTimes(rankSetupTimes, 1, 0);
         std::printf("\nstep | Allgather + upsweep max / median [ms] | sweep max / median [ms]\n");
         for (int step = 0; step < steps; ++step)

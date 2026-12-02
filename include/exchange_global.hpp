@@ -19,6 +19,7 @@
 #include <bit>
 #include <cassert>
 #include <span>
+#include <type_traits>
 #include <vector>
 #include <mpi.h>
 #ifdef _OPENMP
@@ -91,15 +92,15 @@ RankBoxes<T> rankBoxes(const SfcAssignment<KeyType>& assignment, const Box<T>& b
     return rb;
 }
 
-/*! @brief true if mac, a center and squared radius scaled by macScale, fails for a span node of rank r
+/*! @brief true if mac, a center and squared radius, fails for a span node of rank r
  *
  * A mac that passes the bounding box passes every span node inside it.
  */
 template<class T>
-bool macFails(Vec4<T> mac, const RankBoxes<T>& rb, int r, T macScale, const Box<T>& box)
+bool macFails(Vec4<T> mac, const RankBoxes<T>& rb, int r, const Box<T>& box)
 {
-    T    macSq = mac[3] * macScale;
-    auto fails = [&](TreeNodeIndex k) { return evaluateMacPbc(makeVec3(mac), macSq, rb.centers[k], rb.sizes[k], box); };
+    auto fails = [&](TreeNodeIndex k)
+    { return evaluateMacPbc(makeVec3(mac), mac[3], rb.centers[k], rb.sizes[k], box); };
     TreeNodeIndex first = rb.offsets[r];
     if (!fails(first)) { return false; }
     for (TreeNodeIndex k = first + 1; k < rb.offsets[r + 1]; ++k)
@@ -116,7 +117,7 @@ bool macFails(Vec4<T> mac, const RankBoxes<T>& rb, int r, T macScale, const Box<
  */
 template<class KeyType, class T>
 bool needs(OctreeView<const KeyType> tree, TreeNodeIndex i, bool isLeaf, std::span<const Vec4<T>> macCenters,
-           const RankBoxes<T>& rb, int rank, int low, T tol, const Box<T>& box)
+           const RankBoxes<T>& rb, int rank, int low, const Box<T>& box)
 {
     KeyType prefix    = tree.prefixes[i];
     Vec4<T> parentMac = macCenters[tree.parents[(i - 1) / 8]];
@@ -131,8 +132,8 @@ bool needs(OctreeView<const KeyType> tree, TreeNodeIndex i, bool isLeaf, std::sp
         {
             continue;
         }
-        if (!macFails(parentMac, rb, r, T(1) + tol, box)) { continue; }
-        if (isLeaf || !macFails(macCenters[i], rb, r, T(1) - tol, box)) { return true; }
+        if (!macFails(parentMac, rb, r, box)) { continue; }
+        if (isLeaf || !macFails(macCenters[i], rb, r, box)) { return true; }
     }
     return false;
 }
@@ -140,11 +141,11 @@ bool needs(OctreeView<const KeyType> tree, TreeNodeIndex i, bool isLeaf, std::sp
 //! @brief true if a receiver needs node parent or one of its ancestors, so the rank computes the parent
 template<class KeyType, class T>
 bool computesParent(OctreeView<const KeyType> tree, TreeNodeIndex parent, std::span<const Vec4<T>> macCenters,
-                    const RankBoxes<T>& rb, int rank, int low, T tol, const Box<T>& box)
+                    const RankBoxes<T>& rb, int rank, int low, const Box<T>& box)
 {
     for (TreeNodeIndex ancestor = parent; ancestor != 0; ancestor = tree.parents[(ancestor - 1) / 8])
     {
-        if (needs(tree, ancestor, false, macCenters, rb, rank, low, tol, box)) { return true; }
+        if (needs(tree, ancestor, false, macCenters, rb, rank, low, box)) { return true; }
     }
     return false;
 }
@@ -157,12 +158,11 @@ bool computesParent(OctreeView<const KeyType> tree, TreeNodeIndex parent, std::s
  */
 template<class KeyType, class T>
 std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                                        int src, int first, std::span<const Vec4<T>> macCenters,
-                                        const RankBoxes<T>& rb, int dst, int low, bool dstComputesParent, T tol,
-                                        const Box<T>& box)
+                                        int src, int first, std::span<const Vec4<T>> macCenters, const RankBoxes<T>& rb,
+                                        int dst, int low, bool dstComputesParent, const Box<T>& box)
 {
-    int                        mask = (1 << first) - 1;
-    std::vector<KeyType>       keys;
+    int                  mask = (1 << first) - 1;
+    std::vector<KeyType> keys;
     spanKeys(assignment[src & ~mask], assignment[(src | mask) + 1], keys);
     std::vector<TreeNodeIndex> cover;
     for (std::size_t i = 0; i + 1 < keys.size(); ++i)
@@ -177,11 +177,11 @@ std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const Sf
         TreeNodeIndex i = stack.back();
         stack.pop_back();
         bool isLeaf = tree.childOffsets[i] == 0;
-        if (needs(tree, i, isLeaf, macCenters, rb, dst, low, tol, box)) { nodes.push_back(i); }
+        if (needs(tree, i, isLeaf, macCenters, rb, dst, low, box)) { nodes.push_back(i); }
         bool descend = false;
         for (int r = dst & ((1 << low) - 1); !isLeaf && !descend && r < int(rb.offsets.size()) - 1; r += 1 << low)
         {
-            descend = macFails(macCenters[i], rb, r, T(1) + tol, box);
+            descend = macFails(macCenters[i], rb, r, box);
         }
         if (descend)
         {
@@ -199,20 +199,23 @@ std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const Sf
     return nodes;
 }
 
+//! @brief sweep lists, the node indices on the execution side, counts and offsets on the host
 template<class Exec>
 struct SweepLists
 {
-    std::vector<int>                   sendPeers, recvPeers;
-    std::vector<cstone::TreeNodeIndex> sendDispl, recvDispl;
-    std::vector<cstone::TreeNodeIndex> sendOffsets, recvOffsets;
-    std::vector<cstone::TreeNodeIndex> sendIdx, recvIdx;
-    std::vector<cstone::TreeNodeIndex> computeOffsets, computeIdx;
+    template<class V>
+    using AccVector = std::conditional_t<execution::HaveGpu<Exec>{}, DeviceVector<V>, std::vector<V>>;
+
+    std::vector<int>           sendPeers, recvPeers;
+    std::vector<TreeNodeIndex> sendDispl, recvDispl;
+    std::vector<TreeNodeIndex> sendOffsets, recvOffsets, computeOffsets;
+    AccVector<TreeNodeIndex>   sendIdx, recvIdx, computeIdx;
 };
 
 //! @brief relay shuffle lists of myRank, requires P a power of two and 1, 2 or 4 leaves per rank
 template<class Exec, class KeyType, class T>
 SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const SfcAssignment<KeyType>& assignment,
-                                  std::span<const Vec4<T>> macCenters, const Box<T>& box, T tol, int myRank)
+                                  std::span<const Vec4<T>> macCenters, const Box<T>& box, int myRank)
 {
     const auto offsets       = assignment.treeOffsetsConst();
     int        leavesPerRank = offsets[myRank + 1] - offsets[myRank];
@@ -222,11 +225,11 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const
 
     const auto rb = rankBoxes(assignment, box);
 
-    SweepLists<Exec> lists;
+    SweepLists<Exec>           lists;
+    std::vector<TreeNodeIndex> sendIdx, recvIdx, computeIdx;
     lists.sendOffsets = lists.recvOffsets = lists.computeOffsets = lists.sendDispl = lists.recvDispl = {0};
 
-    // Partners of a round differ from myRank only in rank bits [first, low). 3 bits per round (radix 8) is the time
-    // optimum of the rank relay in the LogGP model and coincides with one tree level per round (model.md Prop. 2).
+    // Round partners are all ranks that differ in [first, low) shifted 3 bits per round (radix 8)
     int first = 0, low = 3 - std::countr_zero(unsigned(leavesPerRank));
     for (; first < numBits; first = low, low = std::min(low + 3, numBits))
     {
@@ -234,11 +237,10 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const
         int group = mask & ~((1 << first) - 1);
         int base  = myRank & ~group;
 
-        // node of the 2^low ranks that agree with myRank above the low bits, myRank computes it with them
-        KeyType parent = encodePlaceholderBit2K(assignment[myRank & ~mask], assignment[(myRank | mask) + 1]);
+        KeyType       parent    = encodePlaceholderBit2K(assignment[myRank & ~mask], assignment[(myRank | mask) + 1]);
         TreeNodeIndex parentIdx = locateNode(parent, gOctree.prefixes, gOctree.levelRange);
 
-        bool myParent = computesParent(gOctree, parentIdx, macCenters, rb, myRank, low, tol, box);
+        bool myParent = computesParent(gOctree, parentIdx, macCenters, rb, myRank, low, box);
 
         std::vector<int> peers;
         for (int peer = base; peer <= (base | group); peer += 1 << first)
@@ -246,17 +248,15 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const
             if (peer != myRank) { peers.push_back(peer); }
         }
 
-        // peers are independent, the lists are appended in peer order afterwards
+        // compute message exchange with all peers
         std::vector<std::vector<TreeNodeIndex>> sendNodes(peers.size()), recvNodes(peers.size());
-#pragma omp parallel for schedule(static) num_threads(std::max(1, std::min(int(peers.size()), omp_get_max_threads())))
+#pragma omp parallel for schedule(static) num_threads(std::min(int(peers.size()), omp_get_max_threads()))
         for (size_t i = 0; i < peers.size(); ++i)
         {
             int  peer       = peers[i];
-            bool peerParent = computesParent(gOctree, parentIdx, macCenters, rb, peer, low, tol, box);
-            sendNodes[i]    = messageNodes(gOctree, assignment, myRank, first, macCenters, rb, peer, low, peerParent,
-                                           tol, box);
-            recvNodes[i]    = messageNodes(gOctree, assignment, peer, first, macCenters, rb, myRank, low, myParent,
-                                           tol, box);
+            bool peerParent = computesParent(gOctree, parentIdx, macCenters, rb, peer, low, box);
+            sendNodes[i] = messageNodes(gOctree, assignment, myRank, first, macCenters, rb, peer, low, peerParent, box);
+            recvNodes[i] = messageNodes(gOctree, assignment, peer, first, macCenters, rb, myRank, low, myParent, box);
         }
 
         for (size_t i = 0; i < peers.size(); ++i)
@@ -264,22 +264,27 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const
             if (!sendNodes[i].empty())
             {
                 lists.sendPeers.push_back(peers[i]);
-                lists.sendIdx.insert(lists.sendIdx.end(), sendNodes[i].begin(), sendNodes[i].end());
-                lists.sendDispl.push_back(lists.sendIdx.size());
+                sendIdx.insert(sendIdx.end(), sendNodes[i].begin(), sendNodes[i].end());
+                lists.sendDispl.push_back(sendIdx.size());
             }
             if (!recvNodes[i].empty())
             {
                 lists.recvPeers.push_back(peers[i]);
-                lists.recvIdx.insert(lists.recvIdx.end(), recvNodes[i].begin(), recvNodes[i].end());
-                lists.recvDispl.push_back(lists.recvIdx.size());
+                recvIdx.insert(recvIdx.end(), recvNodes[i].begin(), recvNodes[i].end());
+                lists.recvDispl.push_back(recvIdx.size());
             }
         }
         lists.sendOffsets.push_back(lists.sendPeers.size());
         lists.recvOffsets.push_back(lists.recvPeers.size());
 
-        if (myParent) { lists.computeIdx.push_back(parentIdx); }
-        lists.computeOffsets.push_back(lists.computeIdx.size());
+        if (myParent) { computeIdx.push_back(parentIdx); }
+        lists.computeOffsets.push_back(computeIdx.size());
     }
+
+    // upload on the GPU
+    lists.sendIdx    = std::move(sendIdx);
+    lists.recvIdx    = std::move(recvIdx);
+    lists.computeIdx = std::move(computeIdx);
     return lists;
 }
 
@@ -289,11 +294,12 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const
  * @param[in]    upsweepNodes    upsweepNodes(nodes, globQ) sets nodes from their children
  */
 template<class Exec, class Q, class UpsweepNodes>
-void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<const TreeNodeIndex> sendIdx,
-                 std::span<const TreeNodeIndex> recvIdx, std::span<Q> globQ, std::span<Q> sendBuf, std::span<Q> recvBuf,
-                 UpsweepNodes&& upsweepNodes, int tag, MPI_Comm comm)
+void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, std::span<Q> sendBuf,
+                 std::span<Q> recvBuf, UpsweepNodes&& upsweepNodes, int tag, MPI_Comm comm)
 {
-    std::span<const TreeNodeIndex> computeIdx(lists.computeIdx);
+    std::span<const TreeNodeIndex> sendIdx(rawPtr(lists.sendIdx), lists.sendIdx.size());
+    std::span<const TreeNodeIndex> recvIdx(rawPtr(lists.recvIdx), lists.recvIdx.size());
+    std::span<const TreeNodeIndex> computeIdx(rawPtr(lists.computeIdx), lists.computeIdx.size());
     int                            numRounds = int(lists.sendOffsets.size()) - 1;
 
     // post all receives first, one request per message
