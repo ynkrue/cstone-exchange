@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 project(global_sweep LANGUAGES CXX CUDA)
 
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 find_package(MPI REQUIRED COMPONENTS CXX)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
@@ -18,6 +22,7 @@ foreach(fork IN ITEMS gromacs sphexa)
         set(target "test_global_exchange_${name}")
         if(name STREQUAL "gromacs")
             add_executable(${target} "test/test_global_exchange_${driver}")
+            target_compile_options(${target} PRIVATE -Wall -Wextra)
         elseif(name STREQUAL "gromacs_gpu")
             add_executable(${target} "test/test_global_exchange_${driver}" test/device_vector.cu
                            "${gromacs_include}/cstone/primitives/primitives_gpu.cu")

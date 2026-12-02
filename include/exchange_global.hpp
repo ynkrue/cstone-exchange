@@ -21,6 +21,9 @@
 #include <span>
 #include <vector>
 #include <mpi.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "cstone/cuda/cuda_utils.hpp"
 #include "cstone/domain/domaindecomp.hpp"
@@ -35,101 +38,136 @@ namespace global_sweep
 {
 using namespace cstone;
 
-/*! @brief true if node prefix fails the min-distance MAC against target, with the squared radius scaled by macScale */
-template<class KeyType, class T>
-bool macFails(KeyType prefix, const IBox& target, float invThetaEff, T macScale, const Box<T>& box)
-{
-    Vec4<T> c     = computeMinMacR2(prefix, invThetaEff, box);
-    auto [tc, ts] = centerAndSize<KeyType>(target, box);
-    return evaluateMacPbc(makeVec3(c), c[3] * macScale, tc, ts, box);
-}
-
-/*! @brief boxes of the ranks that get the data of rank after the round with low low bits, rank included */
+/*! @brief keys of the nodes that span the key range [a, b), followed by b, written into keys */
 template<class KeyType>
-std::vector<IBox> receiverBoxes(const SfcAssignment<KeyType>& assignment, int rank, int low)
+void spanKeys(KeyType a, KeyType b, std::vector<KeyType>& keys)
 {
-    std::vector<IBox> boxes;
-    for (int k = 0; k < (assignment.numRanks() >> low); ++k)
-    {
-        int r = (rank & ((1 << low) - 1)) | (k << low);
-        boxes.push_back(assignmentIBox(assignment[r], assignment[r + 1]));
-    }
-    return boxes;
+    keys.resize(spanSfcRange(a, b) + 1);
+    spanSfcRange(a, b, keys.data());
+    keys.back() = b;
 }
 
-/*! @brief true if some target needs node prefix
+/*! @brief boxes of the span nodes of all ranks, those of rank r in [offsets[r], offsets[r+1])
  *
- * The target does not overlap the node, the parent of the node fails the MAC for it and the node passes or is a leaf.
+ * The first box of a rank bounds the others. Most tests are settled by it alone.
  */
-template<class KeyType, class T>
-bool needs(KeyType prefix, bool isLeaf, std::span<const IBox> targets, float invThetaEff, T tol, const Box<T>& box)
+template<class T>
+struct RankBoxes
 {
-    unsigned level       = decodePrefixLength(prefix) / 3;
-    KeyType  nodeStart   = decodePlaceholderBit(prefix);
-    KeyType  parentStart = enclosingBoxCode(nodeStart, level - 1);
-    KeyType  parent      = encodePlaceholderBit(parentStart, 3 * (level - 1));
-    IBox     nodeBox     = sfcIBox(sfcKey(nodeStart), level);
+    std::vector<IBox>          boxes;
+    std::vector<Vec3<T>>       centers, sizes;
+    std::vector<TreeNodeIndex> offsets;
+};
 
-    for (const IBox& t : targets)
+//! @brief span node boxes of all ranks, each rank led by its bounding box
+template<class KeyType, class T>
+RankBoxes<T> rankBoxes(const SfcAssignment<KeyType>& assignment, const Box<T>& box)
+{
+    RankBoxes<T>         rb;
+    std::vector<KeyType> keys;
+    rb.offsets.push_back(0);
+    for (int r = 0; r < assignment.numRanks(); ++r)
     {
-        if (overlap<KeyType>(nodeBox, t)) { continue; }
-        if (!macFails(parent, t, invThetaEff, T(1) + tol, box)) { continue; }
-        if (isLeaf || !macFails(prefix, t, invThetaEff, T(1) - tol, box)) { return true; }
+        spanKeys(assignment[r], assignment[r + 1], keys);
+        IBox bound = sfcIBox(sfcKey(keys[0]), sfcKey(keys[1]));
+        rb.boxes.push_back(bound);
+        for (std::size_t i = 0; i + 1 < keys.size(); ++i)
+        {
+            IBox b = sfcIBox(sfcKey(keys[i]), sfcKey(keys[i + 1]));
+            bound  = IBox(std::min(bound.xmin(), b.xmin()), std::max(bound.xmax(), b.xmax()),
+                          std::min(bound.ymin(), b.ymin()), std::max(bound.ymax(), b.ymax()),
+                          std::min(bound.zmin(), b.zmin()), std::max(bound.zmax(), b.zmax()));
+            rb.boxes.push_back(b);
+        }
+        rb.boxes[rb.offsets.back()] = bound;
+        rb.offsets.push_back(rb.boxes.size());
+    }
+    for (const IBox& b : rb.boxes)
+    {
+        auto [center, size] = centerAndSize<KeyType>(b, box);
+        rb.centers.push_back(center);
+        rb.sizes.push_back(size);
+    }
+    return rb;
+}
+
+/*! @brief true if mac, a center and squared radius scaled by macScale, fails for a span node of rank r
+ *
+ * A mac that passes the bounding box passes every span node inside it.
+ */
+template<class T>
+bool macFails(Vec4<T> mac, const RankBoxes<T>& rb, int r, T macScale, const Box<T>& box)
+{
+    T    macSq = mac[3] * macScale;
+    auto fails = [&](TreeNodeIndex k) { return evaluateMacPbc(makeVec3(mac), macSq, rb.centers[k], rb.sizes[k], box); };
+    TreeNodeIndex first = rb.offsets[r];
+    if (!fails(first)) { return false; }
+    for (TreeNodeIndex k = first + 1; k < rb.offsets[r + 1]; ++k)
+    {
+        if (fails(k)) { return true; }
     }
     return false;
 }
 
-/*! @brief number of rank bits exchanged after the given round
+/*! @brief true if some receiver needs node i
  *
- * 3 bits per round (radix 8) is the time optimum of the rank relay in the LogGP model and coincides with one tree
- * level per round (see .claude/docs/model.md Proposition 2).
- */
-inline int lowBits(int leavesPerRank, int round) { return 3 * round - std::countr_zero(unsigned(leavesPerRank)); }
-
-/*! @brief true if rank computes its node of the given round
- *
- * That is its level L - round ancestor, needed by a rank behind it or implied by a needed ancestor.
- * The receivers are the boxes of the ranks behind rank in this round (receiverBoxes).
+ * The receivers are the ranks r with r equal to rank in the low bits, rank included. A receiver does not overlap the
+ * node, the parent of the node fails the MAC for it and the node passes or is a leaf.
  */
 template<class KeyType, class T>
-bool computesParent(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment, int rank, int round,
-                    std::span<const IBox> receivers, float invThetaEff, T tol, const Box<T>& box)
+bool needs(OctreeView<const KeyType> tree, TreeNodeIndex i, bool isLeaf, std::span<const Vec4<T>> macCenters,
+           const RankBoxes<T>& rb, int rank, int low, T tol, const Box<T>& box)
 {
-    int numLevels = maxDepth(tree.levelRange, maxTreeLevel<KeyType>{} + 2);
+    KeyType prefix    = tree.prefixes[i];
+    Vec4<T> parentMac = macCenters[tree.parents[(i - 1) / 8]];
+    IBox    nodeBox   = sfcIBox(sfcKey(decodePlaceholderBit(prefix)), decodePrefixLength(prefix) / 3);
+    auto    overlaps  = [&](const IBox& t) { return overlap<KeyType>(nodeBox, t); };
 
-    for (int level = numLevels - round; level >= 1; --level)
+    int numRanks = int(rb.offsets.size()) - 1;
+    for (int r = rank & ((1 << low) - 1); r < numRanks; r += 1 << low)
     {
-        KeyType a = encodePlaceholderBit(assignment[rank], 3 * level);
-        if (needs(a, false, receivers, invThetaEff, tol, box)) { return true; }
+        TreeNodeIndex first = rb.offsets[r], last = rb.offsets[r + 1];
+        if (overlaps(rb.boxes[first]) && std::any_of(rb.boxes.begin() + first + 1, rb.boxes.begin() + last, overlaps))
+        {
+            continue;
+        }
+        if (!macFails(parentMac, rb, r, T(1) + tol, box)) { continue; }
+        if (isLeaf || !macFails(macCenters[i], rb, r, T(1) - tol, box)) { return true; }
     }
     return false;
 }
 
-/*! @brief nodes src sends to dst in the given round, sorted and unique
+//! @brief true if a receiver needs node parent or one of its ancestors, so the rank computes the parent
+template<class KeyType, class T>
+bool computesParent(OctreeView<const KeyType> tree, TreeNodeIndex parent, std::span<const Vec4<T>> macCenters,
+                    const RankBoxes<T>& rb, int rank, int low, T tol, const Box<T>& box)
+{
+    for (TreeNodeIndex ancestor = parent; ancestor != 0; ancestor = tree.parents[(ancestor - 1) / 8])
+    {
+        if (needs(tree, ancestor, false, macCenters, rb, rank, low, tol, box)) { return true; }
+    }
+    return false;
+}
+
+/*! @brief nodes src sends to dst in a round, sorted and unique
  *
- * The nodes of the cover of src needed by the receivers, which are the boxes of the ranks behind dst,
- * plus the cover if dst computes the common parent.
+ * The nodes of the cover of src needed by the receivers, which are the ranks behind dst, plus the cover if dst
+ * computes the common parent. The cover is the span nodes of the 2^first ranks that src knows, its leaves in the first
+ * round.
  */
 template<class KeyType, class T>
 std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                                        int src, int round, std::span<const IBox> receivers, bool dstComputesParent,
-                                        float invThetaEff, T tol, const Box<T>& box)
+                                        int src, int first, std::span<const Vec4<T>> macCenters,
+                                        const RankBoxes<T>& rb, int dst, int low, bool dstComputesParent, T tol,
+                                        const Box<T>& box)
 {
-    int numLevels = maxDepth(tree.levelRange, maxTreeLevel<KeyType>{} + 2);
-    int level     = numLevels - round + 1;
-
-    // cover of src in this round, the nodes it knows
+    int                        mask = (1 << first) - 1;
+    std::vector<KeyType>       keys;
+    spanKeys(assignment[src & ~mask], assignment[(src | mask) + 1], keys);
     std::vector<TreeNodeIndex> cover;
-    if (round == 1)
+    for (std::size_t i = 0; i + 1 < keys.size(); ++i)
     {
-        const auto offsets = assignment.treeOffsetsConst();
-        auto       leaves  = tree.leafToInternalSpan().subspan(offsets[src], offsets[src + 1] - offsets[src]);
-        cover.assign(leaves.begin(), leaves.end());
-    }
-    else
-    {
-        KeyType key = enclosingBoxCode(assignment[src], level);
-        cover.push_back(locateNode(encodePlaceholderBit(key, 3 * level), tree.prefixes, tree.levelRange));
+        cover.push_back(locateNode(keys[i], keys[i + 1], tree.prefixes, tree.levelRange));
     }
 
     // descend while the node fails for some rank behind dst
@@ -139,9 +177,13 @@ std::vector<TreeNodeIndex> messageNodes(OctreeView<const KeyType> tree, const Sf
         TreeNodeIndex i = stack.back();
         stack.pop_back();
         bool isLeaf = tree.childOffsets[i] == 0;
-        if (needs(tree.prefixes[i], isLeaf, receivers, invThetaEff, tol, box)) { nodes.push_back(i); }
-        auto fails = [&](const IBox& t) { return macFails(tree.prefixes[i], t, invThetaEff, T(1) + tol, box); };
-        if (!isLeaf && std::any_of(receivers.begin(), receivers.end(), fails))
+        if (needs(tree, i, isLeaf, macCenters, rb, dst, low, tol, box)) { nodes.push_back(i); }
+        bool descend = false;
+        for (int r = dst & ((1 << low) - 1); !isLeaf && !descend && r < int(rb.offsets.size()) - 1; r += 1 << low)
+        {
+            descend = macFails(macCenters[i], rb, r, T(1) + tol, box);
+        }
+        if (descend)
         {
             for (int c = 0; c < 8; ++c)
             {
@@ -170,60 +212,72 @@ struct SweepLists
 //! @brief relay shuffle lists of myRank, requires P a power of two and 1, 2 or 4 leaves per rank
 template<class Exec, class KeyType, class T>
 SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> gOctree, const SfcAssignment<KeyType>& assignment,
-                                  const Box<T>& box, float invThetaEff, T tol, int myRank)
+                                  std::span<const Vec4<T>> macCenters, const Box<T>& box, T tol, int myRank)
 {
     const auto offsets       = assignment.treeOffsetsConst();
     int        leavesPerRank = offsets[myRank + 1] - offsets[myRank];
-    int        numRounds     = maxDepth(gOctree.levelRange, maxTreeLevel<KeyType>{} + 2);
+    int        numBits       = std::countr_zero(unsigned(assignment.numRanks()));
     assert(std::has_single_bit(unsigned(assignment.numRanks())) &&
            (leavesPerRank == 1 || leavesPerRank == 2 || leavesPerRank == 4));
+
+    const auto rb = rankBoxes(assignment, box);
 
     SweepLists<Exec> lists;
     lists.sendOffsets = lists.recvOffsets = lists.computeOffsets = lists.sendDispl = lists.recvDispl = {0};
 
-    for (int round = 1; round <= numRounds; ++round)
+    // Partners of a round differ from myRank only in rank bits [first, low). 3 bits per round (radix 8) is the time
+    // optimum of the rank relay in the LogGP model and coincides with one tree level per round (model.md Prop. 2).
+    int first = 0, low = 3 - std::countr_zero(unsigned(leavesPerRank));
+    for (; first < numBits; first = low, low = std::min(low + 3, numBits))
     {
-        // partners differ from myRank only in the rank bits of this round, at most 7 partners
-        int low   = lowBits(leavesPerRank, round);
-        int first = std::max(0, lowBits(leavesPerRank, round - 1));
-        int group = (1 << low) - (1 << first);
+        int mask  = (1 << low) - 1;
+        int group = mask & ~((1 << first) - 1);
         int base  = myRank & ~group;
 
-        auto myReceivers = receiverBoxes(assignment, myRank, low);
-        bool myParent    = computesParent(gOctree, assignment, myRank, round, myReceivers, invThetaEff, tol, box);
+        // node of the 2^low ranks that agree with myRank above the low bits, myRank computes it with them
+        KeyType parent = encodePlaceholderBit2K(assignment[myRank & ~mask], assignment[(myRank | mask) + 1]);
+        TreeNodeIndex parentIdx = locateNode(parent, gOctree.prefixes, gOctree.levelRange);
 
+        bool myParent = computesParent(gOctree, parentIdx, macCenters, rb, myRank, low, tol, box);
+
+        std::vector<int> peers;
         for (int peer = base; peer <= (base | group); peer += 1 << first)
         {
-            if (peer == myRank) { continue; }
+            if (peer != myRank) { peers.push_back(peer); }
+        }
 
-            auto peerReceivers = receiverBoxes(assignment, peer, low);
-            bool peerParent    = computesParent(gOctree, assignment, peer, round, peerReceivers, invThetaEff, tol, box);
-            auto sendNodes =
-                messageNodes(gOctree, assignment, myRank, round, peerReceivers, peerParent, invThetaEff, tol, box);
-            auto recvNodes =
-                messageNodes(gOctree, assignment, peer, round, myReceivers, myParent, invThetaEff, tol, box);
-            if (!sendNodes.empty())
+        // peers are independent, the lists are appended in peer order afterwards
+        std::vector<std::vector<TreeNodeIndex>> sendNodes(peers.size()), recvNodes(peers.size());
+#pragma omp parallel for schedule(static) num_threads(std::max(1, std::min(int(peers.size()), omp_get_max_threads())))
+        for (size_t i = 0; i < peers.size(); ++i)
+        {
+            int  peer       = peers[i];
+            bool peerParent = computesParent(gOctree, parentIdx, macCenters, rb, peer, low, tol, box);
+            sendNodes[i]    = messageNodes(gOctree, assignment, myRank, first, macCenters, rb, peer, low, peerParent,
+                                           tol, box);
+            recvNodes[i]    = messageNodes(gOctree, assignment, peer, first, macCenters, rb, myRank, low, myParent,
+                                           tol, box);
+        }
+
+        for (size_t i = 0; i < peers.size(); ++i)
+        {
+            if (!sendNodes[i].empty())
             {
-                lists.sendPeers.push_back(peer);
-                lists.sendIdx.insert(lists.sendIdx.end(), sendNodes.begin(), sendNodes.end());
+                lists.sendPeers.push_back(peers[i]);
+                lists.sendIdx.insert(lists.sendIdx.end(), sendNodes[i].begin(), sendNodes[i].end());
                 lists.sendDispl.push_back(lists.sendIdx.size());
             }
-            if (!recvNodes.empty())
+            if (!recvNodes[i].empty())
             {
-                lists.recvPeers.push_back(peer);
-                lists.recvIdx.insert(lists.recvIdx.end(), recvNodes.begin(), recvNodes.end());
+                lists.recvPeers.push_back(peers[i]);
+                lists.recvIdx.insert(lists.recvIdx.end(), recvNodes[i].begin(), recvNodes[i].end());
                 lists.recvDispl.push_back(lists.recvIdx.size());
             }
         }
         lists.sendOffsets.push_back(lists.sendPeers.size());
         lists.recvOffsets.push_back(lists.recvPeers.size());
 
-        if (myParent)
-        {
-            // parent of the covers exchanged in this round
-            KeyType parent = encodePlaceholderBit(assignment[myRank], 3 * (numRounds - round));
-            lists.computeIdx.push_back(locateNode(parent, gOctree.prefixes, gOctree.levelRange));
-        }
+        if (myParent) { lists.computeIdx.push_back(parentIdx); }
         lists.computeOffsets.push_back(lists.computeIdx.size());
     }
     return lists;

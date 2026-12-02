@@ -30,7 +30,7 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     const float               invTheta  = cstone::invThetaMinMac(1.1f);
     constexpr double          tolerance = 1e-4;
 
-    // setup for correctness checks
+    // MAC centers for the sweep lists and the markMacs check
     std::vector<cstone::Vec4<double>> macCenters(gOctree.numNodes);
     for (cstone::TreeNodeIndex i = 0; i < gOctree.numNodes; ++i)
     {
@@ -56,7 +56,8 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     /// Global Exchange
     MPI_Barrier(comm);
     const double setupStart = MPI_Wtime();
-    const auto lists = createSweepLists(exec, gOctree, assignment, box, invTheta, tolerance, myRank);
+    const auto lists = createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters),
+                                        box, tolerance, myRank);
     double     setupTime = MPI_Wtime() - setupStart;
 
     Vector<cstone::TreeNodeIndex> sendIdx(lists.sendIdx), recvIdx(lists.recvIdx);
@@ -77,7 +78,6 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
                 localLeaves[i][k] = double((firstLeaf + i + step + 1) * (k + 1));
             }
         }
-
         gLeafQLoc = localLeaves;
 
         /// Allgather Reference Exchange
