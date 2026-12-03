@@ -72,112 +72,87 @@ int testGlobalExchangeSphexa(cstone::OctreeView<const Key> gOctree, const cstone
     std::vector<cstone::Vec4<double>> macCenters;
     const auto checkNodes  = makeCheckNodes(gOctree, assignment, box, invTheta, myRank, macCenters);
     const auto ownedLeaves = gOctree.leafToInternalSpan().subspan(firstLeaf, leafCount);
+    const int* counts      = assignment.numNodesPerRankConst().data();
+    const int* displ       = assignment.treeOffsetsConst().data();
 
-    const auto*         childOffsets = gOctree.childOffsets;
-    std::vector<Center> localCenters(leafCount), allgatherLeafCenters(gOctree.numLeafNodes);
-    std::vector<Center> allgatherCenters(gOctree.numNodes), globCenters(gOctree.numNodes);
-    std::vector<Center> sendCenters, recvCenters;
-    std::vector<Multipole> localMultipoles(leafCount), allgatherLeafMultipoles(gOctree.numLeafNodes);
+    std::vector<Center> leafCenters(leafCount), allgatherLeafCenters(gOctree.numLeafNodes);
+    std::vector<Center> allgatherCenters(gOctree.numNodes), globCenters(gOctree.numNodes), sendCenters, recvCenters;
+    std::vector<Multipole> leafMultipoles(leafCount), allgatherLeafMultipoles(gOctree.numLeafNodes);
     std::vector<Multipole> allgatherMultipoles(gOctree.numNodes), globMultipoles(gOctree.numNodes);
     std::vector<Multipole> sendMultipoles, recvMultipoles;
 
-    auto upsweepCenters = [childOffsets](std::span<const TreeNodeIndex> nodes, Center* centers)
+    auto upsweepCenters = [&](std::span<const TreeNodeIndex> nodes, Center* centers)
     {
         for (TreeNodeIndex node : nodes)
         {
-            centers[node] = cstone::CombineSourceCenter<double>{}(node, childOffsets[node], centers);
+            centers[node] = cstone::CombineSourceCenter<double>{}(node, gOctree.childOffsets[node], centers);
         }
     };
-    auto upsweepMultipoles = [childOffsets, centers = globCenters.data()](std::span<const TreeNodeIndex> nodes,
-                                                                          Multipole*                     multipoles)
+    auto upsweepMultipoles = [&](std::span<const TreeNodeIndex> nodes, Multipole* multipoles)
     {
         for (TreeNodeIndex node : nodes)
         {
-            TreeNodeIndex firstChild = childOffsets[node];
-            ryoanji::M2M(firstChild, firstChild + cstone::eightSiblings, centers[node], centers, multipoles,
-                         multipoles[node]);
+            TreeNodeIndex child = gOctree.childOffsets[node];
+            ryoanji::M2M(child, child + 8, globCenters[node], globCenters.data(), multipoles, multipoles[node]);
         }
     };
 
-    const int* counts = assignment.numNodesPerRankConst().data();
-    const int* displ  = assignment.treeOffsetsConst().data();
-    const auto levelRange = gOctree.levelRangeSpan();
-
-    const std::size_t   numSamples = std::size_t(steps);
-    std::vector<double> centersAllgatherTime(numSamples), centersSweepTime(numSamples);
-    std::vector<double> multipolesAllgatherTime(numSamples), multipolesSweepTime(numSamples);
-    std::vector<double> setupTime(numSamples), allgatherTotal(numSamples), sweepTotal(numSamples);
+    // per step setup, Allgather, centers sweep, multipoles sweep and their sum
+    std::vector<double> times(5 * steps);
     long long           errors = 0;
 
     for (int step = 0; step < steps; ++step)
     {
-        // leaf centers inside the leaf box with positive mass, multipoles from leaf index and step
         for (TreeNodeIndex i = 0; i < leafCount; ++i)
         {
-            const auto   leaf   = firstLeaf + i;
-            const auto   geo    = macCenters[ownedLeaves[i]];
-            const double edge   = std::sqrt(geo[3]) / invTheta;
-            for (int k = 0; k < 3; ++k)
+            const auto geo = macCenters[ownedLeaves[i]];
+            leafCenters[i] = {geo[0], geo[1], geo[2], double(1 + (firstLeaf + i + step) % 5)};
+            for (std::size_t k = 0; k < leafMultipoles[i].size(); ++k)
             {
-                double offset = double((leaf * 7 + step * 3 + k * 5) % 9) / 9 - 0.5;
-                localCenters[i][k] = geo[k] + 0.4 * edge * offset;
-            }
-            localCenters[i][3] = double(1 + (leaf + step) % 5);
-            for (std::size_t k = 0; k < localMultipoles[i].size(); ++k)
-            {
-                localMultipoles[i][k] = float((leaf + step + 1) * (k + 1));
+                leafMultipoles[i][k] = float((firstLeaf + i + step + 1) * (k + 1));
             }
         }
 
-        /// Allgatherv reference, centers
+        /// Allgather Reference Exchange
         MPI_Barrier(comm);
         double start = MPI_Wtime();
-        cstone::mpiAllgathervGpuDirect(exec, localCenters.data(), leafCount, allgatherLeafCenters.data(), counts,
+        cstone::mpiAllgathervGpuDirect(exec, leafCenters.data(), leafCount, allgatherLeafCenters.data(), counts,
                                        displ, comm);
         cstone::scatter(exec, gOctree.leafToInternalSpan(), allgatherLeafCenters.data(), allgatherCenters.data());
-        cstone::upsweep(levelRange, gOctree.childOffsets, allgatherCenters.data(),
+        cstone::upsweep(gOctree.levelRangeSpan(), gOctree.childOffsets, allgatherCenters.data(),
                         cstone::CombineSourceCenter<double>{});
-        centersAllgatherTime[step] = MPI_Wtime() - start;
-
-        /// Allgatherv reference, multipoles
-        MPI_Barrier(comm);
-        start = MPI_Wtime();
-        cstone::mpiAllgathervGpuDirect(exec, localMultipoles.data(), leafCount, allgatherLeafMultipoles.data(), counts,
+        cstone::mpiAllgathervGpuDirect(exec, leafMultipoles.data(), leafCount, allgatherLeafMultipoles.data(), counts,
                                        displ, comm);
         cstone::scatter(exec, gOctree.leafToInternalSpan(), allgatherLeafMultipoles.data(), allgatherMultipoles.data());
-        ryoanji::upsweepMultipoles(levelRange, gOctree.childOffsets, allgatherCenters.data(),
+        ryoanji::upsweepMultipoles(gOctree.levelRangeSpan(), gOctree.childOffsets, allgatherCenters.data(),
                                    allgatherMultipoles.data());
-        multipolesAllgatherTime[step] = MPI_Wtime() - start;
+        times[5 * step + 1] = MPI_Wtime() - start;
 
-        /// P2P Global Exchange, setup
+        /// P2P Global Exchange
         MPI_Barrier(comm);
         start = MPI_Wtime();
         const auto lists = createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters),
                                             box, myRank);
-        setupTime[step]  = MPI_Wtime() - start;
+        times[5 * step] = MPI_Wtime() - start;
         sendCenters.resize(lists.sendIdx.size());
         recvCenters.resize(lists.recvIdx.size());
         sendMultipoles.resize(lists.sendIdx.size());
         recvMultipoles.resize(lists.recvIdx.size());
 
-        /// P2P Global Exchange, centers
         MPI_Barrier(comm);
         start = MPI_Wtime();
-        cstone::scatter(exec, ownedLeaves, localCenters.data(), globCenters.data());
-        globalSweep(exec, lists, std::span<Center>(globCenters), std::span<Center>(sendCenters),
-                    std::span<Center>(recvCenters), upsweepCenters, 0, comm);
-        centersSweepTime[step] = MPI_Wtime() - start;
+        cstone::scatter(exec, ownedLeaves, leafCenters.data(), globCenters.data());
+        globalSweep(exec, lists, std::span(globCenters), std::span(sendCenters), std::span(recvCenters),
+                    upsweepCenters, 0, comm);
+        times[5 * step + 2] = MPI_Wtime() - start;
 
-        /// P2P Global Exchange, multipoles
         MPI_Barrier(comm);
         start = MPI_Wtime();
-        cstone::scatter(exec, ownedLeaves, localMultipoles.data(), globMultipoles.data());
-        globalSweep(exec, lists, std::span<Multipole>(globMultipoles), std::span<Multipole>(sendMultipoles),
-                    std::span<Multipole>(recvMultipoles), upsweepMultipoles, 1, comm);
-        multipolesSweepTime[step] = MPI_Wtime() - start;
-
-        allgatherTotal[step] = centersAllgatherTime[step] + multipolesAllgatherTime[step];
-        sweepTotal[step]     = setupTime[step] + centersSweepTime[step] + multipolesSweepTime[step];
+        cstone::scatter(exec, ownedLeaves, leafMultipoles.data(), globMultipoles.data());
+        globalSweep(exec, lists, std::span(globMultipoles), std::span(sendMultipoles), std::span(recvMultipoles),
+                    upsweepMultipoles, 1, comm);
+        times[5 * step + 3] = MPI_Wtime() - start;
+        times[5 * step + 4] = times[5 * step + 2] + times[5 * step + 3];
 
         for (TreeNodeIndex i : checkNodes)
         {
@@ -187,35 +162,22 @@ int testGlobalExchangeSphexa(cstone::OctreeView<const Key> gOctree, const cstone
     }
 
     MPI_Allreduce(MPI_IN_PLACE, &errors, 1, MPI_LONG_LONG_INT, MPI_SUM, comm);
-    const std::size_t   sampleCount = myRank == 0 ? numRanks : 0;
-    // columns of the step table
-    const std::vector<const std::vector<double>*> columns = {&setupTime,
-                                                             &centersAllgatherTime,
-                                                             &centersSweepTime,
-                                                             &multipolesAllgatherTime,
-                                                             &multipolesSweepTime,
-                                                             &allgatherTotal,
-                                                             &sweepTotal};
-    std::vector<std::vector<double>> rankTimes(columns.size(), std::vector<double>(sampleCount * steps));
-    for (std::size_t c = 0; c < columns.size(); ++c)
-    {
-        MPI_Gather(columns[c]->data(), steps, MPI_DOUBLE, rankTimes[c].data(), steps, MPI_DOUBLE, 0, comm);
-    }
+    std::vector<double> rankTimes(myRank == 0 ? numRanks * times.size() : 0);
+    MPI_Gather(times.data(), times.size(), MPI_DOUBLE, rankTimes.data(), times.size(), MPI_DOUBLE, 0, comm);
     if (myRank == 0)
     {
-        std::printf("tree: P %d, %d leaves, centers %zu B, multipoles %zu B\n", numRanks, gOctree.numLeafNodes,
+        std::printf("sphexa: P %d, %d leaves, centers %zu B, multipoles %zu B\n", numRanks, gOctree.numLeafNodes,
                     sizeof(Center), sizeof(Multipole));
-        std::printf("step | setup | centers Allgather + upsweep | centers sweep | multipoles Allgather + upsweep | "
-                    "multipoles sweep | Allgather total | p2p total, max / median [ms]\n");
+        std::printf("step | allgather |   setup |   sweep | centers | multipoles\n");
         for (int step = 0; step < steps; ++step)
         {
-            std::printf("%4d", step + 1);
-            for (const auto& times : rankTimes)
-            {
-                std::printf(" | ");
-                printMaxMedian(times, steps, step, numRanks);
-            }
-            std::printf("\n");
+            const double setup      = medianMs(rankTimes, times.size(), 5 * step, numRanks);
+            const double allgather  = medianMs(rankTimes, times.size(), 5 * step + 1, numRanks);
+            const double centers    = medianMs(rankTimes, times.size(), 5 * step + 2, numRanks);
+            const double multipoles = medianMs(rankTimes, times.size(), 5 * step + 3, numRanks);
+            const double sweep      = medianMs(rankTimes, times.size(), 5 * step + 4, numRanks);
+            std::printf("%4d | %9.3f | %7.3f | %7.3f | %7.3f | %10.3f\n", step + 1, allgather, setup, sweep,
+                        centers, multipoles);
         }
         std::printf("p2p sweep: %s (%lld errors)\n", errors ? "FAIL" : "PASS", errors);
     }

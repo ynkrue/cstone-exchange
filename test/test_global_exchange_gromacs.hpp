@@ -37,8 +37,8 @@ inline cstone::SfcAssignment<unsigned> makeEqualSegmentTree(int numRanks, std::v
                                                 globalLeaves.data());
 }
 
-// Print the max and median over ranks of times[rank * stride + step] in ms.
-inline void printMaxMedian(const std::vector<double>& times, int stride, int step, int numRanks)
+// Median over ranks of times[rank * stride + step] in ms.
+inline double medianMs(const std::vector<double>& times, int stride, int step, int numRanks)
 {
     std::vector<double> samples(numRanks);
     for (int rank = 0; rank < numRanks; ++rank)
@@ -46,9 +46,7 @@ inline void printMaxMedian(const std::vector<double>& times, int stride, int ste
         samples[rank] = times[rank * stride + step];
     }
     std::sort(samples.begin(), samples.end());
-    const auto   middle = samples.size() / 2;
-    const double median = (samples[(samples.size() - 1) / 2] + samples[middle]) / 2;
-    std::printf("%.3f / %.3f", samples.back() * 1e3, median * 1e3);
+    return (samples[(samples.size() - 1) / 2] + samples[samples.size() / 2]) / 2 * 1e3;
 }
 
 // MAC centers for the sweep lists and the nodes that markMacs says rank myRank needs, to check the sweep.
@@ -104,6 +102,8 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     const auto checkNodes = makeCheckNodes(gOctree, assignment, box, invTheta, myRank, macCenters);
 
     /// Global Exchange
+    // untimed warm-up, so that the setup time excludes first-call costs
+    createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters), box, myRank);
     MPI_Barrier(comm);
     const double setupStart = MPI_Wtime();
     const auto   lists =
@@ -165,17 +165,13 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     MPI_Gather(sweepTime.data(), steps, MPI_DOUBLE, rankSweepTimes.data(), steps, MPI_DOUBLE, 0, comm);
     if (myRank == 0)
     {
-        std::printf("tree: P %d, %d leaves, Q %zu B | sweep setup max / median [ms]: ", numRanks, gOctree.numLeafNodes,
-                    sizeof(Q));
-        printMaxMedian(rankSetupTimes, 1, 0, numRanks);
-        std::printf("\nstep | Allgather + upsweep max / median [ms] | sweep max / median [ms]\n");
+        std::printf("gromacs: P %d, %d leaves, Q %zu B, setup %.3f ms\n", numRanks, gOctree.numLeafNodes, sizeof(Q),
+                    medianMs(rankSetupTimes, 1, 0, numRanks));
+        std::printf("step | allgather |   sweep\n");
         for (int step = 0; step < steps; ++step)
         {
-            std::printf("%4d | ", step + 1);
-            printMaxMedian(rankAllgatherTimes, steps, step, numRanks);
-            std::printf(" | ");
-            printMaxMedian(rankSweepTimes, steps, step, numRanks);
-            std::printf("\n");
+            std::printf("%4d | %9.3f | %7.3f\n", step + 1, medianMs(rankAllgatherTimes, steps, step, numRanks),
+                        medianMs(rankSweepTimes, steps, step, numRanks));
         }
         std::printf("p2p sweep: %s (%lld errors)\n", errors ? "FAIL" : "PASS", errors);
     }
