@@ -30,6 +30,14 @@ foreach(fork IN ITEMS gromacs sphexa)
         elseif(name STREQUAL "sphexa")
             add_executable(${target} "test/test_global_exchange_${driver}")
             target_compile_options(${target} PRIVATE -Wall -Wextra)
+        elseif(name STREQUAL "sphexa_gpu")
+            add_executable(${target} "test/test_global_exchange_${driver}"
+                           "${sphexa_include}/cstone/cuda/device_vector.cu"
+                           "${sphexa_include}/cstone/primitives/primitives_gpu.cu"
+                           "${sphexa_include}/cstone/focus/source_center_gpu.cu"
+                           "${SPHEXA_SOURCE_DIR}/ryoanji/src/ryoanji/nbody/upsweep_gpu.cu")
+            target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+            target_compile_definitions(${target} PRIVATE CSTONE_HAVE_GPU_AWARE_MPI)
         else()
             add_library(${target} OBJECT "test/test_global_exchange_${driver}")
         endif()

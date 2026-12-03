@@ -34,7 +34,7 @@ inline cstone::SfcAssignment<unsigned> makeEqualSegmentTree(int numRanks, std::v
     globalLeaves = cstone::computeSpanningTree<unsigned>(domainBoundaries);
     // DomainFixed assigns the spanning tree using one dummy count per leaf.
     return cstone::makeSfcAssignment(numRanks, std::vector<unsigned>(cstone::nNodes(globalLeaves), 1),
-                                                globalLeaves.data());
+                                     globalLeaves.data());
 }
 
 // Median over ranks of times[rank * stride + step] in ms.
@@ -49,21 +49,15 @@ inline double medianMs(const std::vector<double>& times, int stride, int step, i
     return (samples[(samples.size() - 1) / 2] + samples[samples.size() / 2]) / 2 * 1e3;
 }
 
-// MAC centers for the sweep lists and the nodes that markMacs says rank myRank needs, to check the sweep.
+// Nodes that markMacs says rank myRank needs for the given MAC centers, to check the sweep.
 template<class Key>
-std::vector<cstone::TreeNodeIndex> makeCheckNodes(cstone::OctreeView<const Key> gOctree,
-                                                  const cstone::SfcAssignment<Key>& assignment,
-                                                  const cstone::Box<double>& box, float invTheta, int myRank,
-                                                  std::vector<cstone::Vec4<double>>& macCenters)
+std::vector<cstone::TreeNodeIndex>
+makeCheckNodes(cstone::OctreeView<const Key> gOctree, const cstone::SfcAssignment<Key>& assignment,
+               const cstone::Box<double>& box, int myRank, std::span<const cstone::Vec4<double>> macCenters)
 {
     const auto leafCount = assignment.numNodesPerRankConst()[myRank];
     const auto firstLeaf = assignment.treeOffsetsConst()[myRank];
 
-    macCenters.resize(gOctree.numNodes);
-    for (cstone::TreeNodeIndex i = 0; i < gOctree.numNodes; ++i)
-    {
-        macCenters[i] = cstone::computeMinMacR2(gOctree.prefixes[i], invTheta, box);
-    }
     std::vector<std::uint8_t> macs(gOctree.numNodes, 0);
     cstone::markMacs(gOctree.prefixes, gOctree.childOffsets, gOctree.parents, macCenters.data(), box,
                      gOctree.leaves + firstLeaf, leafCount, false, macs.data());
@@ -98,8 +92,12 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     const cstone::Box<double> box(0, 1, cstone::BoundaryType::periodic);
     const float               invTheta = cstone::invThetaMinMac(1.1f);
 
-    std::vector<cstone::Vec4<double>> macCenters;
-    const auto checkNodes = makeCheckNodes(gOctree, assignment, box, invTheta, myRank, macCenters);
+    std::vector<cstone::Vec4<double>> macCenters(gOctree.numNodes);
+    for (cstone::TreeNodeIndex i = 0; i < gOctree.numNodes; ++i)
+    {
+        macCenters[i] = cstone::computeMinMacR2(gOctree.prefixes[i], invTheta, box);
+    }
+    const auto checkNodes = makeCheckNodes(gOctree, assignment, box, myRank, macCenters);
 
     /// Global Exchange
     // untimed warm-up, so that the setup time excludes first-call costs
