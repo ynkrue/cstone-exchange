@@ -16,9 +16,6 @@
 #pragma once
 
 #include <algorithm>
-#include <bit>
-#include <array>
-#include <cassert>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -74,8 +71,9 @@ void addRounds(OctreeView<const KeyType> tree, std::span<const TreeNodeIndex> no
     } while (k < nodes.size());
 }
 
-/*! @brief Build a radix-eight relay from the global nodes requested by this rank.
+/*! @brief Build a mixed-radix relay from the global nodes requested by this rank.
  *
+ * Each round groups up to eight ranks, or a larger prime factor of the rank count.
  * Walk the rounds backwards. A previous group either owns the node or the node must
  * be computed here. Requests received from peers become sends in the sweep.
  */
@@ -86,25 +84,31 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
     int rank, numRanks;
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &numRanks);
-    assert(std::has_single_bit(unsigned(numRanks)));
 
     struct Round
     {
-        int                                       first, slot;
-        std::array<std::vector<TreeNodeIndex>, 8> send, recv;
-        std::vector<TreeNodeIndex>                compute;
+        int                                     stride, myPos;
+        std::vector<std::vector<TreeNodeIndex>> send, recv;
+        std::vector<TreeNodeIndex>              compute;
     };
 
     std::vector<Round>         rounds;
     std::vector<TreeNodeIndex> demand(requested.begin(), requested.end()), lowerDemand, children;
-    int                        bits = std::bit_width(unsigned(numRanks)) - 1;
-    for (int low = bits;;)
+    for (int span = numRanks;;)
     {
-        int   first  = std::max(0, low - 3);
-        int   groups = 1 << (low - first);
-        int   base   = rank & ~((1 << low) - 1);
-        int   slot   = (rank - base) >> first;
-        auto& round  = rounds.emplace_back(Round{first, slot, {}, {}, {}});
+        // largest divisor of span up to 8, else the smallest prime factor
+        int groupSize = std::min(span, 8);
+        while (span % groupSize != 0) { --groupSize; }
+        if (span > 1 && groupSize == 1)
+        {
+            for (groupSize = 9; span % groupSize != 0;) { ++groupSize; }
+        }
+        int   stride    = span / groupSize;
+        int   firstRank = rank - rank % span;
+        int   myPos     = (rank - firstRank) / stride;
+        auto& round     = rounds.emplace_back(Round{stride, myPos, {}, {}, {}});
+        round.send.resize(groupSize);
+        round.recv.resize(groupSize);
 
         // Cornerstone numbers nodes by level and SFC key. Visiting parents in index order
         // therefore appends their children in index order too. Merge the two sorted streams.
@@ -121,20 +125,20 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
             if (node == direct) { ++i; }
             if (node == generated) { ++j; }
             TreeNodeIndex child = tree.childOffsets[node];
-            if (low)
+            if (span > 1)
             {
                 auto [start, end] = decodePlaceholderBit2K(tree.prefixes[node]);
-                int g             = 0;
-                while (g + 1 < groups && assignment[base + ((g + 1) << first)] <= start)
+                int peerPos       = 0;
+                while (peerPos + 1 < groupSize && assignment[firstRank + (peerPos + 1) * stride] <= start)
                 {
-                    ++g;
+                    ++peerPos;
                 }
-                if (end <= assignment[base + ((g + 1) << first)])
+                if (end <= assignment[firstRank + (peerPos + 1) * stride])
                 {
-                    if (g == slot) { lowerDemand.push_back(node); }
+                    if (peerPos == myPos) { lowerDemand.push_back(node); }
                     else
                     {
-                        round.recv[g].push_back(node);
+                        round.recv[peerPos].push_back(node);
                     }
                     continue;
                 }
@@ -149,32 +153,32 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
             }
         }
         std::reverse(round.compute.begin(), round.compute.end());
-        if (low == 0) { break; }
+        if (span == 1) { break; }
 
         // Post one request list per peer, including empty lists. Its order is the forward wire order.
         std::vector<MPI_Request> requests;
-        for (int g = 0; g < groups; ++g)
+        for (int peerPos = 0; peerPos < groupSize; ++peerPos)
         {
-            if (g == slot) { continue; }
-            int peer = rank ^ ((slot ^ g) << first);
-            mpiSendAsync(round.recv[g].data(), round.recv[g].size(), peer, 0, requests, comm);
+            if (peerPos == myPos) { continue; }
+            int peer = rank + (peerPos - myPos) * stride;
+            mpiSendAsync(round.recv[peerPos].data(), round.recv[peerPos].size(), peer, 0, requests, comm);
         }
-        for (int g = 0; g < groups; ++g)
+        for (int peerPos = 0; peerPos < groupSize; ++peerPos)
         {
-            if (g == slot) { continue; }
-            int        peer = rank ^ ((slot ^ g) << first);
+            if (peerPos == myPos) { continue; }
+            int        peer = rank + (peerPos - myPos) * stride;
             MPI_Status status;
             MPI_Probe(peer, 0, comm, &status);
             int count;
             mpiGetCount<TreeNodeIndex>(&status, &count);
-            auto& send = round.send[g];
+            auto& send = round.send[peerPos];
             send.resize(count);
             mpiRecvSync(send.data(), count, peer, 0, MPI_STATUS_IGNORE, comm);
             lowerDemand.insert(lowerDemand.end(), send.begin(), send.end());
         }
         MPI_Waitall(int(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
         demand.swap(lowerDemand);
-        low = first;
+        span = stride;
     }
 
     SweepLists<Exec>           lists;
@@ -182,19 +186,19 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
     lists.sendOffsets = lists.recvOffsets = lists.computeOffsets = lists.sendDispl = lists.recvDispl = {0};
     for (auto it = rounds.rbegin(); it != rounds.rend(); ++it)
     {
-        for (int g = 0; g < 8; ++g)
+        for (int peerPos = 0; peerPos < int(it->send.size()); ++peerPos)
         {
-            int peer = rank ^ ((it->slot ^ g) << it->first);
-            if (!it->send[g].empty())
+            int peer = rank + (peerPos - it->myPos) * it->stride;
+            if (!it->send[peerPos].empty())
             {
                 lists.sendPeers.push_back(peer);
-                sendIdx.insert(sendIdx.end(), it->send[g].begin(), it->send[g].end());
+                sendIdx.insert(sendIdx.end(), it->send[peerPos].begin(), it->send[peerPos].end());
                 lists.sendDispl.push_back(sendIdx.size());
             }
-            if (!it->recv[g].empty())
+            if (!it->recv[peerPos].empty())
             {
                 lists.recvPeers.push_back(peer);
-                recvIdx.insert(recvIdx.end(), it->recv[g].begin(), it->recv[g].end());
+                recvIdx.insert(recvIdx.end(), it->recv[peerPos].begin(), it->recv[peerPos].end());
                 lists.recvDispl.push_back(recvIdx.size());
             }
         }
