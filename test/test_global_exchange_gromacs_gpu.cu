@@ -38,6 +38,8 @@ __global__ void sumParents(TreeNodeIndex first, const TreeNodeIndex* nodes, cons
 int main(int argc, char** argv)
 {
     using Key = unsigned;
+    using Q = util::array<double, 98>;
+    using cstone::TreeNodeIndex;
 
     MPI_Init(&argc, &argv);
     int myRank, numRanks;
@@ -54,6 +56,7 @@ int main(int argc, char** argv)
         cstone::OctreeData<Key, cstone::execution::Cpu> gOctree;
         gOctree.resize(cstone::nNodes(globalLeaves));
         cstone::updateInternalTree<Key>(globalLeaves, gOctree.data());
+        
         auto gOctreeView   = gOctree.cdata();
         gOctreeView.leaves = globalLeaves.data();
 

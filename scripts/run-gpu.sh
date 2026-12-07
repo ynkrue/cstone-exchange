@@ -8,10 +8,9 @@
 #SBATCH --exclusive
 #SBATCH --uenv=prgenv-gnu/26.9:3103280092
 #SBATCH --view=default
-#SBATCH --output=%x-%j.out
+#SBATCH --output=logs/%x-%j.out
 
-# Submit from the repository root. To write into logs/, create it before
-# submitting with --output=logs/%x-%j.out.
+# Submit from the repository root.
 # GPU test on 4, 8, ... nodes up to the allocation (P 16 up), 4 ranks per node with one GPU each
 export MPICH_GPU_IPC_THRESHOLD=1
 export MPIR_CVAR_ENABLE_NODE_COMM=1

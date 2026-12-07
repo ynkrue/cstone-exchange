@@ -8,10 +8,9 @@
 #SBATCH --exclusive
 #SBATCH --uenv=prgenv-gnu/26.9:3103280092
 #SBATCH --view=default
-#SBATCH --output=%x-%j.out
+#SBATCH --output=logs/%x-%j.out
 
-# Submit from the repository root. To write into logs/, create it before
-# submitting with --output=logs/%x-%j.out.
+# Submit from the repository root.
 # CPU test on P 16, 32, ... up to 64 ranks per allocated node, nodes filled with up to 64 ranks each
 BIN=${1:-build/test_global_exchange_gromacs}
 

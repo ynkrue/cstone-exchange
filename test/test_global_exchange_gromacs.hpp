@@ -98,14 +98,13 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
         macCenters[i] = cstone::computeMinMacR2(gOctree.prefixes[i], invTheta, box);
     }
     const auto checkNodes = makeCheckNodes(gOctree, assignment, box, myRank, macCenters);
+    const auto requested = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
 
     /// Global Exchange
-    // untimed warm-up, so that the setup time excludes first-call costs
-    createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters), box, myRank);
+    createSweepLists(exec, gOctree, assignment, requested, comm); // untimed warm-up
     MPI_Barrier(comm);
     const double setupStart = MPI_Wtime();
-    const auto   lists =
-        createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters), box, myRank);
+    const auto lists = createSweepLists(exec, gOctree, assignment, requested, comm);
     double setupTime = MPI_Wtime() - setupStart;
 
     auto                ownedLeavesAcc = gOctreeAcc.leafToInternalSpan().subspan(firstLeaf, leafCount);
@@ -118,6 +117,7 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
 
     for (int step = 0; step < steps; ++step)
     {
+        // populate
         for (std::size_t i = 0; i < localLeaves.size(); ++i)
         {
             for (std::size_t k = 0; k < localLeaves[i].size(); ++k)
@@ -144,6 +144,7 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
                     {recvBuf.data(), recvBuf.size()}, upsweepNodes, tag, comm);
         sweepTime[step] = MPI_Wtime() - sweepStart;
 
+        // correctness check
         const auto& allgatherHostQ = cstone::toHost(allgatherGlobQ);
         const auto& sweepHostQ     = cstone::toHost(globQ);
         for (cstone::TreeNodeIndex i : checkNodes)
@@ -152,6 +153,7 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
         }
     }
 
+    // output summary
     MPI_Allreduce(MPI_IN_PLACE, &errors, 1, MPI_LONG_LONG_INT, MPI_SUM, comm);
     int numRanks;
     MPI_Comm_size(comm, &numRanks);

@@ -73,6 +73,9 @@ __global__ void upsweepMultipoleNodesKernel(const TreeNodeIndex* nodes, TreeNode
 int main(int argc, char** argv)
 {
     using Key = std::uint64_t;
+    using Center    = cstone::SourceCenterType<double>;
+    using Multipole = ryoanji::CartesianQuadrupole<float>;
+    using cstone::TreeNodeIndex;
 
     MPI_Init(&argc, &argv);
     int myRank, numRanks;
@@ -90,6 +93,7 @@ int main(int argc, char** argv)
         cstone::OctreeData<Key, cstone::execution::Cpu> gOctree;
         gOctree.resize(cstone::nNodes(globalLeaves));
         cstone::updateInternalTree<Key>(globalLeaves, gOctree.data());
+
         auto gOctreeView   = gOctree.cdata();
         gOctreeView.leaves = globalLeaves.data();
 

@@ -22,7 +22,7 @@
 
 namespace global_sweep
 {
-// Same global tree bucket as SPH-EXA, about 100 leaves per rank.
+// Same global tree bucket as SPH-EXA.
 inline unsigned sphexaBucketSize(std::size_t keysPerRank)
 { return unsigned(std::max<std::size_t>(64, keysPerRank / 100)); }
 
@@ -75,7 +75,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
 
     // The geometric MAC covers the vector MAC of SPH-EXA (invThetaMinToVec).
     constexpr float           theta = 0.5f;
-    const cstone::Box<double> box(0, 1, cstone::BoundaryType::periodic);
+    const cstone::Box<double> box(0, 1, cstone::BoundaryType::open);
 
     std::vector<cstone::Vec4<double>> macCenters(gOctree.numNodes);
     for (TreeNodeIndex i = 0; i < gOctree.numNodes; ++i)
@@ -83,6 +83,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         macCenters[i] = cstone::computeMinMacR2(gOctree.prefixes[i], cstone::invThetaMinToVec(theta), box);
     }
     const auto checkNodes     = makeCheckNodes(gOctree, assignment, box, myRank, macCenters);
+    const auto requested = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
     const auto ownedLeaves    = gOctree.leafToInternalSpan().subspan(firstLeaf, leafCount);
     const auto ownedLeavesAcc = gOctreeAcc.leafToInternalSpan().subspan(firstLeaf, leafCount);
     const int* counts         = assignment.numNodesPerRankConst().data();
@@ -96,12 +97,13 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
     Vector<Multipole>      allgatherMultipoles(gOctree.numNodes), globMultipoles(gOctree.numNodes);
     Vector<Multipole>      sendMultipoles, recvMultipoles;
 
-    // per step setup, Allgather, centers sweep, multipoles sweep and their sum
-    std::vector<double> times(5 * steps);
+    // per step setup, Allgather, combined sweep
+    std::vector<double> times(3 * steps);
     long long           errors = 0;
 
     for (int step = 0; step < steps; ++step)
     {
+        // populate
         for (TreeNodeIndex i = 0; i < leafCount; ++i)
         {
             const auto center = macCenters[ownedLeaves[i]];
@@ -129,14 +131,13 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         upsweepMultipoles(gOctreeAcc.levelRangeSpan(), gOctreeAcc.childOffsets, allgatherCenters.data(),
                           allgatherMultipoles.data());
         if constexpr (cstone::execution::HaveGpu<Exec>{}) { cstone::syncGpu(exec); }
-        times[5 * step + 1] = MPI_Wtime() - start;
+        times[3 * step + 1] = MPI_Wtime() - start;
 
         /// P2P Global Exchange
         MPI_Barrier(comm);
         start = MPI_Wtime();
-        const auto lists =
-            createSweepLists(exec, gOctree, assignment, std::span<const cstone::Vec4<double>>(macCenters), box, myRank);
-        times[5 * step] = MPI_Wtime() - start;
+        const auto lists = createSweepLists(exec, gOctree, assignment, requested, comm);
+        times[3 * step] = MPI_Wtime() - start;
         sendCenters.resize(lists.sendIdx.size());
         recvCenters.resize(lists.recvIdx.size());
         sendMultipoles.resize(lists.sendIdx.size());
@@ -148,19 +149,15 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         globalSweep(exec, lists, std::span<Center>(globCenters.data(), globCenters.size()),
                     {sendCenters.data(), sendCenters.size()}, {recvCenters.data(), recvCenters.size()},
                     upsweepCenterNodes, 0, comm);
-        times[5 * step + 2] = MPI_Wtime() - start;
-
-        MPI_Barrier(comm);
-        start = MPI_Wtime();
         cstone::scatter(exec, ownedLeavesAcc, gLeafMultipoles.data(), globMultipoles.data());
         globalSweep(
             exec, lists, std::span<Multipole>(globMultipoles.data(), globMultipoles.size()),
             {sendMultipoles.data(), sendMultipoles.size()}, {recvMultipoles.data(), recvMultipoles.size()},
             [&](std::span<const TreeNodeIndex> nodes, Multipole* multipoles)
             { upsweepMultipoleNodes(nodes, globCenters.data(), multipoles); }, 1, comm);
-        times[5 * step + 3] = MPI_Wtime() - start;
-        times[5 * step + 4] = times[5 * step + 2] + times[5 * step + 3];
+        times[3 * step + 2] = MPI_Wtime() - start;
 
+        // correctness check
         const auto& allgatherHostCenters    = cstone::toHost(allgatherCenters);
         const auto& allgatherHostMultipoles = cstone::toHost(allgatherMultipoles);
         const auto& sweepHostCenters        = cstone::toHost(globCenters);
@@ -172,6 +169,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         }
     }
 
+    // output summary
     MPI_Allreduce(MPI_IN_PLACE, &errors, 1, MPI_LONG_LONG_INT, MPI_SUM, comm);
     std::vector<double> rankTimes(myRank == 0 ? numRanks * times.size() : 0);
     MPI_Gather(times.data(), times.size(), MPI_DOUBLE, rankTimes.data(), times.size(), MPI_DOUBLE, 0, comm);
@@ -180,16 +178,13 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         std::printf("sphexa: P %d, %d leaves (%d per rank), bucket %u, theta %.2f, centers %zu B, multipoles %zu B\n",
                     numRanks, gOctree.numLeafNodes, gOctree.numLeafNodes / numRanks, bucketSize, theta, sizeof(Center),
                     sizeof(Multipole));
-        std::printf("step | allgather |   setup |   sweep | centers | multipoles\n");
+        std::printf("step | allgather |   setup |   sweep\n");
         for (int step = 0; step < steps; ++step)
         {
-            const double setup      = medianMs(rankTimes, times.size(), 5 * step, numRanks);
-            const double allgather  = medianMs(rankTimes, times.size(), 5 * step + 1, numRanks);
-            const double centers    = medianMs(rankTimes, times.size(), 5 * step + 2, numRanks);
-            const double multipoles = medianMs(rankTimes, times.size(), 5 * step + 3, numRanks);
-            const double sweep      = medianMs(rankTimes, times.size(), 5 * step + 4, numRanks);
-            std::printf("%4d | %9.3f | %7.3f | %7.3f | %7.3f | %10.3f\n", step + 1, allgather, setup, sweep, centers,
-                        multipoles);
+            const double setup     = medianMs(rankTimes, times.size(), 3 * step, numRanks);
+            const double allgather = medianMs(rankTimes, times.size(), 3 * step + 1, numRanks);
+            const double sweep     = medianMs(rankTimes, times.size(), 3 * step + 2, numRanks);
+            std::printf("%4d | %9.3f | %7.3f | %7.3f\n", step + 1, allgather, setup, sweep);
         }
         std::printf("p2p sweep: %s (%lld errors)\n", errors ? "FAIL" : "PASS", errors);
     }
