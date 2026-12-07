@@ -36,7 +36,8 @@ foreach(fork IN ITEMS gromacs sphexa)
                            "${sphexa_include}/cstone/primitives/primitives_gpu.cu"
                            "${sphexa_include}/cstone/focus/source_center_gpu.cu"
                            "${SPHEXA_SOURCE_DIR}/ryoanji/src/ryoanji/nbody/upsweep_gpu.cu")
-            target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+            target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>
+                                   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
             target_compile_definitions(${target} PRIVATE CSTONE_HAVE_GPU_AWARE_MPI)
         else()
             add_library(${target} OBJECT "test/test_global_exchange_${driver}")

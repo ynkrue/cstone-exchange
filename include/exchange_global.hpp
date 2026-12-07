@@ -94,6 +94,7 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
 
     std::vector<Round>         rounds;
     std::vector<TreeNodeIndex> demand(requested.begin(), requested.end()), lowerDemand, children;
+    std::sort(demand.begin(), demand.end());
     for (int span = numRanks;;)
     {
         // largest divisor of span up to 8, else the smallest prime factor
@@ -110,9 +111,7 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
         round.send.resize(groupSize);
         round.recv.resize(groupSize);
 
-        // Cornerstone numbers nodes by level and SFC key. Visiting parents in index order
-        // therefore appends their children in index order too. Merge the two sorted streams.
-        std::sort(demand.begin(), demand.end());
+        // Merge the two sfc sorted streams of nodes and children.
         demand.erase(std::unique(demand.begin(), demand.end()), demand.end());
         lowerDemand.clear();
         children.clear();
@@ -155,7 +154,7 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
         std::reverse(round.compute.begin(), round.compute.end());
         if (span == 1) { break; }
 
-        // Post one request list per peer, including empty lists. Its order is the forward wire order.
+        // one request list per peer, including empty lists.
         std::vector<MPI_Request> requests;
         for (int peerPos = 0; peerPos < groupSize; ++peerPos)
         {
@@ -163,6 +162,7 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
             int peer = rank + (peerPos - myPos) * stride;
             mpiSendAsync(round.recv[peerPos].data(), round.recv[peerPos].size(), peer, 0, requests, comm);
         }
+        // Merge each received request into the sorted demand.
         for (int peerPos = 0; peerPos < groupSize; ++peerPos)
         {
             if (peerPos == myPos) { continue; }
@@ -175,6 +175,7 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
             send.resize(count);
             mpiRecvSync(send.data(), count, peer, 0, MPI_STATUS_IGNORE, comm);
             lowerDemand.insert(lowerDemand.end(), send.begin(), send.end());
+            std::inplace_merge(lowerDemand.begin(), lowerDemand.end() - count, lowerDemand.end());
         }
         MPI_Waitall(int(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
         demand.swap(lowerDemand);
