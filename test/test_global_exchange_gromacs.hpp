@@ -98,13 +98,14 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
         macCenters[i] = cstone::computeMinMacR2(gOctree.prefixes[i], invTheta, box);
     }
     const auto checkNodes = makeCheckNodes(gOctree, assignment, box, myRank, macCenters);
-    const auto requested = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
+    const auto targets    = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
 
     /// Global Exchange
-    createSweepLists(exec, gOctree, assignment, requested, comm); // untimed warm-up
+    SweepLists<Exec> lists;
+    createSweepLists(exec, gOctree, assignment, targets, lists, comm); // untimed warm-up
     MPI_Barrier(comm);
     const double setupStart = MPI_Wtime();
-    const auto lists = createSweepLists(exec, gOctree, assignment, requested, comm);
+    createSweepLists(exec, gOctree, assignment, targets, lists, comm);
     double setupTime = MPI_Wtime() - setupStart;
 
     auto                ownedLeavesAcc = gOctreeAcc.leafToInternalSpan().subspan(firstLeaf, leafCount);

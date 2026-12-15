@@ -83,7 +83,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         macCenters[i] = cstone::computeMinMacR2(gOctree.prefixes[i], cstone::invThetaMinToVec(theta), box);
     }
     const auto checkNodes     = makeCheckNodes(gOctree, assignment, box, myRank, macCenters);
-    const auto requested = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
+    const auto targets        = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
     const auto ownedLeaves    = gOctree.leafToInternalSpan().subspan(firstLeaf, leafCount);
     const auto ownedLeavesAcc = gOctreeAcc.leafToInternalSpan().subspan(firstLeaf, leafCount);
     const int* counts         = assignment.numNodesPerRankConst().data();
@@ -101,6 +101,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
     std::vector<double> times(3 * steps);
     long long           errors = 0;
 
+    SweepLists<Exec> lists;
     for (int step = 0; step < steps; ++step)
     {
         // populate
@@ -136,7 +137,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         /// P2P Global Exchange
         MPI_Barrier(comm);
         start = MPI_Wtime();
-        const auto lists = createSweepLists(exec, gOctree, assignment, requested, comm);
+        createSweepLists(exec, gOctree, assignment, targets, lists, comm);
         times[3 * step] = MPI_Wtime() - start;
         sendCenters.resize(lists.sendIdx.size());
         recvCenters.resize(lists.recvIdx.size());

@@ -8,7 +8,7 @@
  */
 
 /*! @file
- * @brief GROMACS isolated global exchange
+ * @brief Point-to-point global exchange with a k-ary butterfly relay
  *
  * @author Yannik Rüfenacht <yannik.rue@gmail.com>
  */
@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -32,10 +33,11 @@ namespace global_sweep
 {
 using namespace cstone;
 
-/*! @brief sweep lists, the node indices on exec's memory, counts and offsets on the host
+/*! @brief sweep lists, the node indices on exec's memory, the offsets on the host
  *
- * Round k has the send, recv and compute list. The send and recv offsets count messages,
- * the compute offsets count nodes.
+ * The send and recv offsets map each message to its contiguous set of nodes.
+ * The round offsets are indexed by round and point to its messages,
+ * or to its nodes for the compute list.
  */
 template<class Exec>
 struct SweepLists
@@ -44,15 +46,12 @@ struct SweepLists
     using AccVector = std::conditional_t<execution::HaveGpu<Exec>{}, DeviceVector<V>, std::vector<V>>;
 
     std::vector<int>           sendPeers, recvPeers;
-    std::vector<TreeNodeIndex> sendDispl, recvDispl;
-    std::vector<TreeNodeIndex> sendOffsets, recvOffsets, computeOffsets;
+    std::vector<TreeNodeIndex> sendOffsets, recvOffsets;
+    std::vector<TreeNodeIndex> sendRoundOffsets, recvRoundOffsets, computeRoundOffsets;
     AccVector<TreeNodeIndex>   sendIdx, recvIdx, computeIdx;
 };
 
-/*! @brief adds one compute-only round for all node levels in node span
- *
- * Nodes at each level are grouped and appended to the compute list with empty send/recv lists.
- */
+//! @brief adds one compute-only round for all levels of the given nodes
 template<class Exec, class KeyType>
 void addRounds(OctreeView<const KeyType> tree, std::span<const TreeNodeIndex> nodes, SweepLists<Exec>& lists,
                std::vector<TreeNodeIndex>& computeIdx)
@@ -61,25 +60,31 @@ void addRounds(OctreeView<const KeyType> tree, std::span<const TreeNodeIndex> no
     std::size_t k     = 0;
     do
     {
+        // group by level to enforce the child-parent dependencies of the upsweep
         for (std::size_t begin = k; k < nodes.size() && level(k) == level(begin); ++k)
         {
             computeIdx.push_back(nodes[k]);
         }
-        lists.sendOffsets.push_back(lists.sendPeers.size());
-        lists.recvOffsets.push_back(lists.recvPeers.size());
-        lists.computeOffsets.push_back(computeIdx.size());
+        lists.sendRoundOffsets.push_back(lists.sendPeers.size());
+        lists.recvRoundOffsets.push_back(lists.recvPeers.size());
+        lists.computeRoundOffsets.push_back(computeIdx.size());
     } while (k < nodes.size());
 }
 
-/*! @brief Build a mixed-radix relay from the global nodes requested by this rank.
+/*! @brief Build a round based k-ary butterfly relay from the global nodes requested by this rank.
+ *
+ * @param[in]  tree     fully linked global octree, on the host
+ * @param[in]  targets  global node indices requested by this rank
+ * @param[out] lists    sweep lists, reuses the capacity of the previous lists
  *
  * Each round groups up to eight ranks, or a larger prime factor of the rank count.
- * Walk the rounds backwards. A previous group either owns the node or the node must
- * be computed here. Requests received from peers become sends in the sweep.
+ * Walk the sweep rounds backwards. In a previous round either a peer owns the node
+ * and sends it or the node must be computed here. Requests received from peers
+ * become sends in the sweep.
  */
 template<class Exec, class KeyType>
-SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                                  std::span<const TreeNodeIndex> requested, MPI_Comm comm)
+void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
+                      std::span<const TreeNodeIndex> targets, SweepLists<Exec>& lists, MPI_Comm comm)
 {
     int rank, numRanks;
     MPI_Comm_rank(comm, &rank);
@@ -87,29 +92,36 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
 
     struct Round
     {
-        int                                     stride, myPos;
+        int                                     stride, myIndex;
         std::vector<std::vector<TreeNodeIndex>> send, recv;
         std::vector<TreeNodeIndex>              compute;
     };
 
     std::vector<Round>         rounds;
-    std::vector<TreeNodeIndex> needed(requested.begin(), requested.end()), nextNeeded, children;
+    std::vector<TreeNodeIndex> needed(targets.begin(), targets.end()), nextNeeded, children;
     std::sort(needed.begin(), needed.end());
-    for (int span = numRanks;;)
+    int groupSize = numRanks;
+    while (true)
     {
-        // largest divisor of span up to 8, else the smallest prime factor
-        int radix = std::min(span, 8);
-        while (span % radix != 0) { --radix; }
-        if (span > 1 && radix == 1)
+        // largest divisor of groupSize up to 8, else the smallest prime factor
+        int numGroups = std::min(groupSize, 8);
+        while (groupSize % numGroups != 0)
         {
-            for (radix = 9; span % radix != 0;) { ++radix; }
+            --numGroups;
         }
-        int   stride    = span / radix;
-        int   firstRank = rank - rank % span;
-        int   myPos     = (rank - firstRank) / stride;
-        auto& round     = rounds.emplace_back(Round{stride, myPos, {}, {}, {}});
-        round.send.resize(radix);
-        round.recv.resize(radix);
+        if (groupSize > 1 && numGroups == 1)
+        {
+            for (numGroups = 9; groupSize % numGroups != 0;)
+            {
+                ++numGroups;
+            }
+        }
+        int   stride     = groupSize / numGroups;
+        int   groupStart = rank - rank % groupSize;
+        int   myIndex    = (rank - groupStart) / stride;
+        auto& round      = rounds.emplace_back(Round{stride, myIndex, {}, {}, {}});
+        round.send.resize(numGroups);
+        round.recv.resize(numGroups);
 
         // Merge the two index sorted (level, sfc) streams of nodes and children.
         needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
@@ -118,89 +130,95 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
         std::size_t i = 0, j = 0;
         while (i < needed.size() || j < children.size())
         {
-            auto direct    = i < needed.size() ? needed[i] : tree.numNodes;
-            auto generated = j < children.size() ? children[j] : tree.numNodes;
-            auto node      = std::min(direct, generated);
-            if (node == direct) { ++i; }
-            if (node == generated) { ++j; }
-            TreeNodeIndex child = tree.childOffsets[node];
-            if (span > 1)
+            auto fromNeeded   = i < needed.size() ? needed[i] : tree.numNodes;
+            auto fromChildren = j < children.size() ? children[j] : tree.numNodes;
+            auto node         = std::min(fromNeeded, fromChildren);
+            if (node == fromNeeded) { ++i; }
+            if (node == fromChildren) { ++j; }
+            TreeNodeIndex firstChild = tree.childOffsets[node];
+            auto [keyStart, keyEnd]  = decodePlaceholderBit2K(tree.prefixes[node]);
+            assert(assignment[groupStart] <= keyStart);
+            assert(keyEnd <= assignment[groupStart + groupSize]);
+            if (groupSize > 1)
             {
-                auto [start, end] = decodePlaceholderBit2K(tree.prefixes[node]);
-                int peerPos       = 0;
-                while (peerPos + 1 < radix && assignment[firstRank + (peerPos + 1) * stride] <= start)
+                int peerIndex = 0;
+                while (peerIndex + 1 < numGroups &&
+                       assignment[groupStart + (peerIndex + 1) * stride] <= keyStart)
                 {
-                    ++peerPos;
+                    ++peerIndex;
                 }
-                if (end <= assignment[firstRank + (peerPos + 1) * stride])
+                if (keyEnd <= assignment[groupStart + (peerIndex + 1) * stride])
                 {
-                    if (peerPos == myPos) { nextNeeded.push_back(node); }
+                    if (peerIndex == myIndex) { nextNeeded.push_back(node); }
                     else
                     {
-                        round.recv[peerPos].push_back(node);
+                        round.recv[peerIndex].push_back(node);
                     }
                     continue;
                 }
             }
-            if (child)
+            if (firstChild)
             {
                 round.compute.push_back(node);
                 for (int c = 0; c < 8; ++c)
                 {
-                    children.push_back(child + c);
+                    children.push_back(firstChild + c);
                 }
             }
         }
         std::reverse(round.compute.begin(), round.compute.end());
-        if (span == 1) { break; }
+        if (groupSize == 1) { break; } // the last round is local, no requests to exchange
 
-        // one request list per peer, including empty lists.
-        std::vector<MPI_Request> requests;
-        for (int peerPos = 0; peerPos < radix; ++peerPos)
+        // one request list per peer
+        std::vector<MPI_Request> mpiRequests;
+        for (int peerIndex = 0; peerIndex < numGroups; ++peerIndex)
         {
-            if (peerPos == myPos) { continue; }
-            int peer = rank + (peerPos - myPos) * stride;
-            mpiSendAsync(round.recv[peerPos].data(), round.recv[peerPos].size(), peer, 0, requests, comm);
+            if (peerIndex == myIndex) { continue; }
+            int peer = rank + (peerIndex - myIndex) * stride;
+            mpiSendAsync(round.recv[peerIndex].data(), round.recv[peerIndex].size(), peer, 0, mpiRequests, comm);
         }
-        // Merge each received request into the sorted next needed nodes.
-        for (int peerPos = 0; peerPos < radix; ++peerPos)
+        // Merge each received request into the sorted next needed nodes
+        for (int peerIndex = 0; peerIndex < numGroups; ++peerIndex)
         {
-            if (peerPos == myPos) { continue; }
-            int        peer = rank + (peerPos - myPos) * stride;
+            if (peerIndex == myIndex) { continue; }
+            int        peer = rank + (peerIndex - myIndex) * stride;
             MPI_Status status;
             MPI_Probe(peer, 0, comm, &status);
             int count;
             mpiGetCount<TreeNodeIndex>(&status, &count);
-            auto& send = round.send[peerPos];
-            send.resize(count);
-            mpiRecvSync(send.data(), count, peer, 0, MPI_STATUS_IGNORE, comm);
-            nextNeeded.insert(nextNeeded.end(), send.begin(), send.end());
+            auto& request = round.send[peerIndex];
+            request.resize(count);
+            mpiRecvSync(request.data(), count, peer, 0, MPI_STATUS_IGNORE, comm);
+            nextNeeded.insert(nextNeeded.end(), request.begin(), request.end());
             std::inplace_merge(nextNeeded.begin(), nextNeeded.end() - count, nextNeeded.end());
         }
-        MPI_Waitall(int(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+        MPI_Waitall(int(mpiRequests.size()), mpiRequests.data(), MPI_STATUSES_IGNORE);
         needed.swap(nextNeeded);
-        span = stride;
+        groupSize = stride;
     }
 
-    SweepLists<Exec>           lists;
+    // build the lists for the sweep
     std::vector<TreeNodeIndex> sendIdx, recvIdx, computeIdx;
-    lists.sendOffsets = lists.recvOffsets = lists.computeOffsets = lists.sendDispl = lists.recvDispl = {0};
+    lists.sendPeers.clear();
+    lists.recvPeers.clear();
+    lists.sendOffsets = lists.recvOffsets = {0};
+    lists.sendRoundOffsets = lists.recvRoundOffsets = lists.computeRoundOffsets = {0};
     for (auto it = rounds.rbegin(); it != rounds.rend(); ++it)
     {
-        for (int peerPos = 0; peerPos < int(it->send.size()); ++peerPos)
+        for (int peerIndex = 0; peerIndex < int(it->send.size()); ++peerIndex)
         {
-            int peer = rank + (peerPos - it->myPos) * it->stride;
-            if (!it->send[peerPos].empty())
+            int peer = rank + (peerIndex - it->myIndex) * it->stride;
+            if (!it->send[peerIndex].empty())
             {
                 lists.sendPeers.push_back(peer);
-                sendIdx.insert(sendIdx.end(), it->send[peerPos].begin(), it->send[peerPos].end());
-                lists.sendDispl.push_back(sendIdx.size());
+                sendIdx.insert(sendIdx.end(), it->send[peerIndex].begin(), it->send[peerIndex].end());
+                lists.sendOffsets.push_back(sendIdx.size());
             }
-            if (!it->recv[peerPos].empty())
+            if (!it->recv[peerIndex].empty())
             {
                 lists.recvPeers.push_back(peer);
-                recvIdx.insert(recvIdx.end(), it->recv[peerPos].begin(), it->recv[peerPos].end());
-                lists.recvDispl.push_back(recvIdx.size());
+                recvIdx.insert(recvIdx.end(), it->recv[peerIndex].begin(), it->recv[peerIndex].end());
+                lists.recvOffsets.push_back(recvIdx.size());
             }
         }
         addRounds(tree, it->compute, lists, computeIdx);
@@ -208,62 +226,64 @@ SweepLists<Exec> createSweepLists(Exec, OctreeView<const KeyType> tree, const Sf
     lists.sendIdx    = std::move(sendIdx);
     lists.recvIdx    = std::move(recvIdx);
     lists.computeIdx = std::move(computeIdx);
-    return lists;
 }
 
 /*! @brief exchange and compute the global nodes of this rank round by round
  *
+ * @param[inout] globQ         values of all global nodes, own leaves already set
+ * @param[in]    upsweepNodes  computes nodes from their children
+ *
  * Each round sends its messages, receives its messages and computes its nodes.
  * The local rounds only compute.
- *
- * @param[inout] globQ           values of all global nodes, own leaves already set
- * @param[in]    upsweepNodes    computes nodes based on their children
  */
 template<class Exec, class Q, class UpsweepNodes>
 void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, std::span<Q> sendBuf,
                  std::span<Q> recvBuf, UpsweepNodes&& upsweepNodes, int tag, MPI_Comm comm)
 {
+    assert(sendBuf.size() >= lists.sendIdx.size());
+    assert(recvBuf.size() >= lists.recvIdx.size());
+
     std::span<const TreeNodeIndex> sendIdx(rawPtr(lists.sendIdx), lists.sendIdx.size());
     std::span<const TreeNodeIndex> recvIdx(rawPtr(lists.recvIdx), lists.recvIdx.size());
     std::span<const TreeNodeIndex> computeIdx(rawPtr(lists.computeIdx), lists.computeIdx.size());
-    int                            numRounds = int(lists.sendOffsets.size()) - 1;
+    int                            numRounds = int(lists.sendRoundOffsets.size()) - 1;
 
     // post all receives first
     std::vector<MPI_Request> recvRequests, sendRequests;
     for (std::size_t m = 0; m < lists.recvPeers.size(); ++m)
     {
-        mpiRecvAsync(recvBuf.data() + lists.recvDispl[m], lists.recvDispl[m + 1] - lists.recvDispl[m],
+        mpiRecvAsync(recvBuf.data() + lists.recvOffsets[m], lists.recvOffsets[m + 1] - lists.recvOffsets[m],
                      lists.recvPeers[m], tag, recvRequests, comm);
     }
 
     for (int round = 0; round < numRounds; ++round)
     {
         // the messages of a round are contiguous
-        TreeNodeIndex sendFirst = lists.sendOffsets[round], sendLast = lists.sendOffsets[round + 1];
+        TreeNodeIndex sendFirst = lists.sendRoundOffsets[round], sendLast = lists.sendRoundOffsets[round + 1];
         if (sendFirst != sendLast)
         {
-            TreeNodeIndex first = lists.sendDispl[sendFirst];
-            TreeNodeIndex count = lists.sendDispl[sendLast] - first;
+            TreeNodeIndex first = lists.sendOffsets[sendFirst];
+            TreeNodeIndex count = lists.sendOffsets[sendLast] - first;
             gather(exec, sendIdx.subspan(first, count), globQ.data(), sendBuf.data() + first);
             if constexpr (execution::HaveGpu<Exec>{}) { syncGpu(exec); }
             for (TreeNodeIndex m = sendFirst; m < sendLast; ++m)
             {
-                mpiSendAsync(sendBuf.data() + lists.sendDispl[m], lists.sendDispl[m + 1] - lists.sendDispl[m],
+                mpiSendAsync(sendBuf.data() + lists.sendOffsets[m], lists.sendOffsets[m + 1] - lists.sendOffsets[m],
                              lists.sendPeers[m], tag, sendRequests, comm);
             }
         }
 
-        TreeNodeIndex recvFirst = lists.recvOffsets[round], recvLast = lists.recvOffsets[round + 1];
+        TreeNodeIndex recvFirst = lists.recvRoundOffsets[round], recvLast = lists.recvRoundOffsets[round + 1];
         if (recvFirst != recvLast)
         {
-            TreeNodeIndex first = lists.recvDispl[recvFirst];
-            TreeNodeIndex count = lists.recvDispl[recvLast] - first;
+            TreeNodeIndex first = lists.recvOffsets[recvFirst];
+            TreeNodeIndex count = lists.recvOffsets[recvLast] - first;
             MPI_Waitall(recvLast - recvFirst, recvRequests.data() + recvFirst, MPI_STATUSES_IGNORE);
             scatter(exec, recvIdx.subspan(first, count), recvBuf.data() + first, globQ.data());
         }
 
-        TreeNodeIndex first = lists.computeOffsets[round];
-        TreeNodeIndex count = lists.computeOffsets[round + 1] - first;
+        TreeNodeIndex first = lists.computeRoundOffsets[round];
+        TreeNodeIndex count = lists.computeRoundOffsets[round + 1] - first;
         upsweepNodes(computeIdx.subspan(first, count), globQ.data());
     }
 
