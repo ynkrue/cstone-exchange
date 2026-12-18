@@ -6,9 +6,8 @@
 
 int main(int argc, char** argv)
 {
-    using Key       = std::uint64_t;
-    using Center    = cstone::SourceCenterType<double>;
-    using Multipole = ryoanji::CartesianQuadrupole<float>;
+    using Key    = std::uint64_t;
+    using Center = cstone::SourceCenterType<double>;
     using cstone::TreeNodeIndex;
 
     MPI_Init(&argc, &argv);
@@ -34,9 +33,6 @@ int main(int argc, char** argv)
         auto upsweepCenters =
             [](std::span<const TreeNodeIndex> levelRange, const TreeNodeIndex* childOffsets, Center* centers)
         { cstone::upsweep(levelRange, childOffsets, centers, cstone::CombineSourceCenter<double>{}); };
-        auto upsweepMultipoles = [](std::span<const TreeNodeIndex> levelRange, const TreeNodeIndex* childOffsets,
-                                    const Center* centers, Multipole* multipoles)
-        { ryoanji::upsweepMultipoles(levelRange, childOffsets, centers, multipoles); };
         auto upsweepCenterNodes =
             [childOffsets = gOctreeView.childOffsets](std::span<const TreeNodeIndex> nodes, Center* centers)
         {
@@ -45,19 +41,9 @@ int main(int argc, char** argv)
                 centers[node] = cstone::CombineSourceCenter<double>{}(node, childOffsets[node], centers);
             }
         };
-        auto upsweepMultipoleNodes = [childOffsets = gOctreeView.childOffsets](std::span<const TreeNodeIndex> nodes,
-                                                                               const Center*                  centers,
-                                                                               Multipole* multipoles)
-        {
-            for (TreeNodeIndex node : nodes)
-            {
-                TreeNodeIndex child = childOffsets[node];
-                ryoanji::M2M(child, child + 8, centers[node], centers, multipoles, multipoles[node]);
-            }
-        };
-        status = global_sweep::testGlobalExchangeSphexa<std::vector>(
-            cstone::execution::cpu, gOctreeView, gOctreeView, assignment, bucketSize, upsweepCenters, upsweepMultipoles,
-            upsweepCenterNodes, upsweepMultipoleNodes, steps, MPI_COMM_WORLD);
+        status = global_sweep::testGlobalExchangeSphexa<std::vector>(cstone::execution::cpu, gOctreeView, gOctreeView,
+                                                                     assignment, bucketSize, upsweepCenters,
+                                                                     upsweepCenterNodes, steps, MPI_COMM_WORLD);
     }
     catch (const std::logic_error& error)
     {
