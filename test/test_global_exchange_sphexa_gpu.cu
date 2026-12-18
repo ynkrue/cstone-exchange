@@ -5,15 +5,12 @@
 #include "cstone/cuda/stream_holder.cuh"
 #include "cstone/focus/source_center_gpu.h"
 #include "cstone/primitives/math.hpp"
-#include "cstone/primitives/warpscan.cuh"
-#include "ryoanji/nbody/upsweep_gpu.h"
 
 #include "test_global_exchange_sphexa.hpp"
 
 namespace
 {
-using Center    = cstone::SourceCenterType<double>;
-using Multipole = ryoanji::CartesianQuadrupole<float>;
+using Center = cstone::SourceCenterType<double>;
 using cstone::TreeNodeIndex;
 
 constexpr int numThreads = 256;
@@ -29,52 +26,12 @@ __global__ void upsweepCenterNodesKernel(const TreeNodeIndex* nodes, TreeNodeInd
     centers[node]      = cstone::CombineSourceCenter<double>{}(node, childOffsets[node], centers);
 }
 
-// Same as upsweepMultipolesKernel of ryoanji, for the nodes of an index list. All 8 lanes of a node take part in the
-// shuffles, so lanes past the end of the list run with firstChild zero instead of returning.
-__global__ void upsweepMultipoleNodesKernel(const TreeNodeIndex* nodes, TreeNodeIndex numNodes,
-                                            const TreeNodeIndex* childOffsets, const Center* centers,
-                                            Multipole* multipoles)
-{
-    TreeNodeIndex tid     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int     nodeIdx = tid / 8;
-
-    TreeNodeIndex node = 0, firstChild = 0;
-    if (nodeIdx < numNodes)
-    {
-        node       = nodes[nodeIdx];
-        firstChild = childOffsets[node];
-    }
-
-    Multipole Mout;
-    Mout = 0;
-
-    if (firstChild)
-    {
-        int child = firstChild + threadIdx.x % 8;
-
-        auto Mi = multipoles[child];
-        auto dX = util::makeVec3(centers[node] - centers[child]);
-        ryoanji::addQuadrupole(Mout, dX, Mi);
-    }
-
-#pragma unroll
-    for (int offset = 1; offset < 8; offset *= 2)
-    {
-        constexpr int mpNumElements = Mout.size();
-#pragma unroll
-        for (int mi = 0; mi < mpNumElements; ++mi)
-            Mout[mi] += cstone::shflDownSync(Mout[mi], offset);
-    }
-
-    if (firstChild && threadIdx.x % 8 == 0) { multipoles[node] = Mout; }
-}
 } // namespace
 
 int main(int argc, char** argv)
 {
-    using Key = std::uint64_t;
-    using Center    = cstone::SourceCenterType<double>;
-    using Multipole = ryoanji::CartesianQuadrupole<float>;
+    using Key    = std::uint64_t;
+    using Center = cstone::SourceCenterType<double>;
     using cstone::TreeNodeIndex;
 
     MPI_Init(&argc, &argv);
@@ -113,17 +70,6 @@ int main(int argc, char** argv)
         auto upsweepCenters =
             [exec](std::span<const TreeNodeIndex> levelRange, const TreeNodeIndex* childOffsets, Center* centers)
         { cstone::upsweepCentersGpu(exec, int(levelRange.size()) - 1, levelRange.data(), childOffsets, centers); };
-        // ryoanji::upsweepMultipoles launches on the default stream, so the stream is synced before and after
-        auto upsweepMultipoles = [exec](std::span<const TreeNodeIndex> levelRange, const TreeNodeIndex* childOffsets,
-                                        const Center* centers, Multipole* multipoles)
-        {
-            cstone::syncGpu(exec);
-            for (int level = int(levelRange.size()) - 2; level >= 0; --level)
-            {
-                ryoanji::upsweepMultipoles(levelRange[level], levelRange[level + 1], childOffsets, centers, multipoles);
-            }
-            checkGpuErrors(cudaStreamSynchronize(0));
-        };
         auto upsweepCenterNodes =
             [exec, childOffsets = gOctreeAccView.childOffsets](std::span<const TreeNodeIndex> nodes, Center* centers)
         {
@@ -132,18 +78,9 @@ int main(int argc, char** argv)
                 nodes.data(), nodes.size(), childOffsets, centers);
             checkGpuErrors(cudaGetLastError());
         };
-        auto upsweepMultipoleNodes =
-            [exec, childOffsets = gOctreeAccView.childOffsets](std::span<const TreeNodeIndex> nodes,
-                                                               const Center* centers, Multipole* multipoles)
-        {
-            if (nodes.empty()) { return; }
-            upsweepMultipoleNodesKernel<<<cstone::iceil(8 * nodes.size(), numThreads), numThreads, 0, exec>>>(
-                nodes.data(), nodes.size(), childOffsets, centers, multipoles);
-            checkGpuErrors(cudaGetLastError());
-        };
         status = global_sweep::testGlobalExchangeSphexa<cstone::DeviceVector>(
-            exec, gOctreeView, gOctreeAccView, assignment, bucketSize, upsweepCenters, upsweepMultipoles,
-            upsweepCenterNodes, upsweepMultipoleNodes, steps, MPI_COMM_WORLD);
+            exec, gOctreeView, gOctreeAccView, assignment, bucketSize, upsweepCenters, upsweepCenterNodes, steps,
+            MPI_COMM_WORLD);
     }
     catch (const std::logic_error& error)
     {

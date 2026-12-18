@@ -15,8 +15,6 @@
 #include "cstone/tree/csarray.hpp"
 #include "cstone/sfc/hilbert.hpp"
 #include "cstone/focus/source_center.hpp"
-#include "ryoanji/nbody/cartesian_qpole.hpp"
-#include "ryoanji/nbody/upsweep_cpu.hpp"
 
 #include "test_global_exchange_gromacs.hpp"
 
@@ -52,17 +50,14 @@ makeIrregularTree(int numRanks, std::size_t keysPerRank, unsigned bucketSize, st
     return cstone::makeSfcAssignment(numRanks, counts, globalLeaves.data());
 }
 
-// Compare the sweep with Allgatherv and a full upsweep for the mass centers and then the multipoles.
-template<template<class...> class Vector, class Exec, class Key, class UpsweepCenters, class UpsweepMultipoles,
-         class UpsweepCenterNodes, class UpsweepMultipoleNodes>
+// Compare the sweep with Allgatherv and a full upsweep for the mass centers.
+template<template<class...> class Vector, class Exec, class Key, class UpsweepCenters, class UpsweepCenterNodes>
 int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, cstone::OctreeView<const Key> gOctreeAcc,
                              const cstone::SfcAssignment<Key>& assignment, unsigned bucketSize,
-                             UpsweepCenters upsweepCenters, UpsweepMultipoles upsweepMultipoles,
-                             UpsweepCenterNodes upsweepCenterNodes, UpsweepMultipoleNodes upsweepMultipoleNodes,
-                             int steps, MPI_Comm comm)
+                             UpsweepCenters upsweepCenters, UpsweepCenterNodes upsweepCenterNodes, int steps,
+                             MPI_Comm comm)
 {
-    using Center    = cstone::SourceCenterType<double>;
-    using Multipole = ryoanji::CartesianQuadrupole<float>;
+    using Center = cstone::SourceCenterType<double>;
     using cstone::TreeNodeIndex;
 
     if (steps <= 0) { throw std::invalid_argument("The step count must be positive"); }
@@ -89,15 +84,11 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
     const int* counts         = assignment.numNodesPerRankConst().data();
     const int* displ          = assignment.treeOffsetsConst().data();
 
-    std::vector<Center>    leafCenters(leafCount);
-    std::vector<Multipole> leafMultipoles(leafCount);
-    Vector<Center>         gLeafCenters(leafCount), allgatherLeafCenters(gOctree.numLeafNodes);
-    Vector<Center>         allgatherCenters(gOctree.numNodes), globCenters(gOctree.numNodes), sendCenters, recvCenters;
-    Vector<Multipole>      gLeafMultipoles(leafCount), allgatherLeafMultipoles(gOctree.numLeafNodes);
-    Vector<Multipole>      allgatherMultipoles(gOctree.numNodes), globMultipoles(gOctree.numNodes);
-    Vector<Multipole>      sendMultipoles, recvMultipoles;
+    std::vector<Center> leafCenters(leafCount);
+    Vector<Center>      gLeafCenters(leafCount), allgatherLeafCenters(gOctree.numLeafNodes);
+    Vector<Center>      allgatherCenters(gOctree.numNodes), globCenters(gOctree.numNodes), sendCenters, recvCenters;
 
-    // per step setup, Allgather, combined sweep
+    // per step setup, Allgather, sweep
     std::vector<double> times(3 * steps);
     long long           errors = 0;
 
@@ -111,14 +102,9 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         {
             const auto center = macCenters[ownedLeaves[i]];
             leafCenters[i]    = {center[0], center[1], center[2], double(1 + (firstLeaf + i + step) % 5)};
-            for (std::size_t k = 0; k < leafMultipoles[i].size(); ++k)
-            {
-                leafMultipoles[i][k] = float((firstLeaf + i + step + 1) * (k + 1));
-            }
         }
 
-        gLeafCenters    = leafCenters;
-        gLeafMultipoles = leafMultipoles;
+        gLeafCenters = leafCenters;
 
         /// Allgather Reference Exchange
         MPI_Barrier(comm);
@@ -127,12 +113,6 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
                                        comm);
         cstone::scatter(exec, gOctreeAcc.leafToInternalSpan(), allgatherLeafCenters.data(), allgatherCenters.data());
         upsweepCenters(gOctreeAcc.levelRangeSpan(), gOctreeAcc.childOffsets, allgatherCenters.data());
-        cstone::mpiAllgathervGpuDirect(exec, gLeafMultipoles.data(), leafCount, allgatherLeafMultipoles.data(), counts,
-                                       displ, comm);
-        cstone::scatter(exec, gOctreeAcc.leafToInternalSpan(), allgatherLeafMultipoles.data(),
-                        allgatherMultipoles.data());
-        upsweepMultipoles(gOctreeAcc.levelRangeSpan(), gOctreeAcc.childOffsets, allgatherCenters.data(),
-                          allgatherMultipoles.data());
         if constexpr (cstone::execution::HaveGpu<Exec>{}) { cstone::syncGpu(exec); }
         times[3 * step + 1] = MPI_Wtime() - start;
 
@@ -143,8 +123,6 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         times[3 * step] = MPI_Wtime() - start;
         sendCenters.resize(lists.sendIdx.size());
         recvCenters.resize(lists.recvIdx.size());
-        sendMultipoles.resize(lists.sendIdx.size());
-        recvMultipoles.resize(lists.recvIdx.size());
 
         MPI_Barrier(comm);
         start = MPI_Wtime();
@@ -152,23 +130,14 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         globalSweep(exec, lists, std::span<Center>(globCenters.data(), globCenters.size()),
                     {sendCenters.data(), sendCenters.size()}, {recvCenters.data(), recvCenters.size()},
                     upsweepCenterNodes, 0, comm);
-        cstone::scatter(exec, ownedLeavesAcc, gLeafMultipoles.data(), globMultipoles.data());
-        globalSweep(
-            exec, lists, std::span<Multipole>(globMultipoles.data(), globMultipoles.size()),
-            {sendMultipoles.data(), sendMultipoles.size()}, {recvMultipoles.data(), recvMultipoles.size()},
-            [&](std::span<const TreeNodeIndex> nodes, Multipole* multipoles)
-            { upsweepMultipoleNodes(nodes, globCenters.data(), multipoles); }, 1, comm);
         times[3 * step + 2] = MPI_Wtime() - start;
 
         // correctness check
-        const auto& allgatherHostCenters    = cstone::toHost(allgatherCenters);
-        const auto& allgatherHostMultipoles = cstone::toHost(allgatherMultipoles);
-        const auto& sweepHostCenters        = cstone::toHost(globCenters);
-        const auto& sweepHostMultipoles     = cstone::toHost(globMultipoles);
+        const auto& allgatherHostCenters = cstone::toHost(allgatherCenters);
+        const auto& sweepHostCenters     = cstone::toHost(globCenters);
         for (TreeNodeIndex i : checkNodes)
         {
             errors += sweepHostCenters[i] != allgatherHostCenters[i];
-            errors += sweepHostMultipoles[i] != allgatherHostMultipoles[i];
         }
     }
 
@@ -178,9 +147,8 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
     MPI_Gather(times.data(), times.size(), MPI_DOUBLE, rankTimes.data(), times.size(), MPI_DOUBLE, 0, comm);
     if (myRank == 0)
     {
-        std::printf("sphexa: P %d, %d leaves (%d per rank), bucket %u, theta %.2f, centers %zu B, multipoles %zu B\n",
-                    numRanks, gOctree.numLeafNodes, gOctree.numLeafNodes / numRanks, bucketSize, theta, sizeof(Center),
-                    sizeof(Multipole));
+        std::printf("sphexa: P %d, %d leaves (%d per rank), bucket %u, theta %.2f, centers %zu B\n", numRanks,
+                    gOctree.numLeafNodes, gOctree.numLeafNodes / numRanks, bucketSize, theta, sizeof(Center));
         std::printf("step | allgather |   setup |   sweep\n");
         for (int step = 0; step < steps; ++step)
         {
