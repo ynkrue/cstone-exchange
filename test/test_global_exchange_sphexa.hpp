@@ -101,6 +101,8 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
     std::vector<double> times(3 * steps);
     long long           errors = 0;
 
+    const int regionSize = countRanksPerNode(comm);
+
     SweepLists<Exec> lists;
     for (int step = 0; step < steps; ++step)
     {
@@ -137,7 +139,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         /// P2P Global Exchange
         MPI_Barrier(comm);
         start = MPI_Wtime();
-        createSweepLists(exec, gOctree, assignment, targets, lists, comm);
+        createSweepLists(exec, gOctree, assignment, targets, lists, regionSize, comm);
         times[3 * step] = MPI_Wtime() - start;
         sendCenters.resize(lists.sendIdx.size());
         recvCenters.resize(lists.recvIdx.size());

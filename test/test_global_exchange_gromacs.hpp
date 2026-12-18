@@ -36,6 +36,16 @@ inline cstone::SfcAssignment<unsigned> makeEqualSegmentTree(int numRanks, std::v
     return cstone::makeSfcAssignment(numRanks, std::vector<unsigned>(cstone::nNodes(globalLeaves), 1),
                                      globalLeaves.data());
 }
+// Number of ranks that share a node with this rank.
+inline int countRanksPerNode(MPI_Comm comm)
+{
+    int      regionSize;
+    MPI_Comm nodeComm;
+    MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &nodeComm);
+    MPI_Comm_size(nodeComm, &regionSize);
+    MPI_Comm_free(&nodeComm);
+    return regionSize;
+}
 
 // Median over ranks of times[rank * stride + step] in ms.
 inline double medianMs(const std::vector<double>& times, int stride, int step, int numRanks)
@@ -101,11 +111,12 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     const auto targets    = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
 
     /// Global Exchange
+    const int        regionSize = countRanksPerNode(comm);
     SweepLists<Exec> lists;
-    createSweepLists(exec, gOctree, assignment, targets, lists, comm); // untimed warm-up
+    createSweepLists(exec, gOctree, assignment, targets, lists, regionSize, comm); // untimed warm-up
     MPI_Barrier(comm);
     const double setupStart = MPI_Wtime();
-    createSweepLists(exec, gOctree, assignment, targets, lists, comm);
+    createSweepLists(exec, gOctree, assignment, targets, lists, regionSize, comm);
     double setupTime = MPI_Wtime() - setupStart;
 
     auto                ownedLeavesAcc = gOctreeAcc.leafToInternalSpan().subspan(firstLeaf, leafCount);

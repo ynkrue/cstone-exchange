@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <deque>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -71,60 +72,111 @@ void addRounds(OctreeView<const KeyType> tree, std::span<const TreeNodeIndex> no
     } while (k < nodes.size());
 }
 
+/*! @brief merges a sorted list into the sorted nodes and removes duplicates
+ *
+ * The split point is kept as an offset: insert may reallocate and invalidate iterators into nodes.
+ */
+inline void mergeInto(std::vector<TreeNodeIndex>& nodes, std::span<const TreeNodeIndex> list)
+{
+    auto middle = nodes.size();
+    nodes.insert(nodes.end(), list.begin(), list.end());
+    std::inplace_merge(nodes.begin(), nodes.begin() + middle, nodes.end());
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+}
+
+//! @brief sends one list to each peer, also if it is empty, and receives one list from each peer
+inline void exchangeLists(const std::vector<int>& peers, const std::vector<std::vector<TreeNodeIndex>>& sendLists,
+                          std::vector<std::vector<TreeNodeIndex>>& recvLists, MPI_Comm comm)
+{
+    std::vector<MPI_Request> mpiRequests;
+    for (std::size_t k = 0; k < peers.size(); ++k)
+    {
+        mpiSendAsync(sendLists[k].data(), sendLists[k].size(), peers[k], 0, mpiRequests, comm);
+    }
+    recvLists.resize(peers.size());
+    for (std::size_t k = 0; k < peers.size(); ++k)
+    {
+        MPI_Status status;
+        MPI_Probe(peers[k], 0, comm, &status);
+        int count;
+        mpiGetCount<TreeNodeIndex>(&status, &count);
+        recvLists[k].resize(count);
+        mpiRecvSync(recvLists[k].data(), count, peers[k], 0, MPI_STATUS_IGNORE, comm);
+    }
+    MPI_Waitall(int(mpiRequests.size()), mpiRequests.data(), MPI_STATUSES_IGNORE);
+}
+
 /*! @brief Build a round based k-ary butterfly relay from the global nodes requested by this rank.
  *
- * @param[in]  tree     fully linked global octree, on the host
- * @param[in]  targets  global node indices requested by this rank
- * @param[out] lists    sweep lists, reuses the capacity of the previous lists
+ * @param[in]  tree             fully linked global octree, on the host
+ * @param[in]  targets          global node indices requested by this rank
+ * @param[out] lists            sweep lists, reuses the capacity of the previous lists
+ * @param[in]  regionSize       ranks per region, the ranks of a region are consecutive
  *
- * Builds the lists backwards from targets, grouping ranks into rounds of up to 8 groups,
- * so each rank has up to about 8 partners per round.
+ * Builds the lists backwards from targets, grouping ranks into rounds of up to 8 groups, or of up to
+ * 8 * regionSize regions when aggregating per region, so each rank has up to about 8 partners per round.
  * A node must either be requested from its owner or computed locally. Requests received during
- * setup become sends during the sweep.
+ * setup become sends during the sweep. Optionally, requests can be aggregated per region (e.g. over
+ * faster network layers). Ranks first combine and deduplicate requests within each region. They
+ * then exchange the requested nodes between distinct regions, with each exchange serving all ranks
+ * in the region.
  */
 template<class Exec, class KeyType>
 void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
-                      std::span<const TreeNodeIndex> targets, SweepLists<Exec>& lists, MPI_Comm comm)
+                      std::span<const TreeNodeIndex> targets, SweepLists<Exec>& lists, int regionSize, MPI_Comm comm)
 {
     int rank, numRanks;
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &numRanks);
+    assert(numRanks % regionSize == 0);
 
     struct Round
     {
-        int                                     stride, myIndex;
+        std::vector<int>                        peers;
         std::vector<std::vector<TreeNodeIndex>> send, recv;
         std::vector<TreeNodeIndex>              compute;
     };
 
-    std::vector<Round>         rounds;
+    std::deque<Round>          rounds; // keeps references valid when the exchange round is added
     std::vector<TreeNodeIndex> needed(targets.begin(), targets.end()), nextNeeded, children;
     std::sort(needed.begin(), needed.end());
+    needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
     int groupSize = numRanks;
     while (true)
     {
-        // largest divisor of groupSize up to 8, else the smallest prime factor
-        int numGroups = std::min(groupSize, 8);
-        while (groupSize % numGroups != 0)
+        bool aggregated     = regionSize > 1 && groupSize > regionSize;
+        int  regionsInGroup = aggregated ? groupSize / regionSize : groupSize;
+        int  maxNumGroups   = aggregated ? 8 * regionSize : 8;
+        // largest divisor of regionsInGroup up to maxNumGroups, else the smallest factor above it
+        int numGroups = std::min(regionsInGroup, maxNumGroups);
+        while (regionsInGroup % numGroups != 0)
         {
             --numGroups;
         }
-        if (groupSize > 1 && numGroups == 1)
+        if (regionsInGroup > 1 && numGroups == 1)
         {
-            for (numGroups = 9; groupSize % numGroups != 0;)
+            for (numGroups = maxNumGroups + 1; regionsInGroup % numGroups != 0;)
             {
                 ++numGroups;
             }
         }
-        int   stride     = groupSize / numGroups;
-        int   groupStart = rank - rank % groupSize;
-        int   myIndex    = (rank - groupStart) / stride;
-        auto& round      = rounds.emplace_back(Round{stride, myIndex, {}, {}, {}});
-        round.send.resize(numGroups);
-        round.recv.resize(numGroups);
+        int  stride     = groupSize / numGroups;
+        int  groupStart = rank - rank % groupSize;
+        int  myIndex    = (rank - groupStart) / stride;
+        auto peerRank   = [&](int peerIndex) { return rank + (peerIndex - myIndex) * stride; };
+        auto subgroupOf = [&](TreeNodeIndex node)
+        {
+            return (assignment.findRank(util::get<0>(decodePlaceholderBit2K(tree.prefixes[node]))) - groupStart) /
+                   stride;
+        };
+        auto& round = rounds.emplace_back();
+        // Rounds whose messages stay inside a region, the intra-region round of an aggregated round or a round
+        // with a group inside one region. A group of one rank has no messages.
+
+        // One request list per peer.
+        std::vector<std::vector<TreeNodeIndex>> requests(numGroups);
 
         // Merge the two index sorted (level, sfc) streams of nodes and children.
-        needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
         nextNeeded.clear();
         children.clear();
         std::size_t i = 0, j = 0;
@@ -141,13 +193,13 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
             assert(keyEnd <= assignment[groupStart + groupSize]);
             if (groupSize > 1)
             {
-                int peerIndex = (assignment.findRank(keyStart) - groupStart) / stride;
+                int peerIndex = subgroupOf(node);
                 if (keyEnd <= assignment[groupStart + (peerIndex + 1) * stride])
                 {
                     if (peerIndex == myIndex) { nextNeeded.push_back(node); }
                     else
                     {
-                        round.recv[peerIndex].push_back(node);
+                        requests[peerIndex].push_back(node);
                     }
                     continue;
                 }
@@ -164,30 +216,53 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
         std::reverse(round.compute.begin(), round.compute.end());
         if (groupSize == 1) { break; } // the last round is local, no requests to exchange
 
-        // one request list per peer
-        std::vector<MPI_Request> mpiRequests;
+        int localRank = rank % regionSize;
+        if (aggregated)
+        {
+            // Intra-region round where local rank j % regionSize collects the requests of the region to subgroup j.
+            std::vector<std::vector<TreeNodeIndex>> toLocalRank(regionSize);
+            for (int peerIndex = 0; peerIndex < numGroups; ++peerIndex)
+            {
+                mergeInto(toLocalRank[peerIndex % regionSize], requests[peerIndex]);
+            }
+            auto handled = std::move(toLocalRank[localRank]);
+            toLocalRank.erase(toLocalRank.begin() + localRank);
+            for (int peerLocalRank = 0; peerLocalRank < regionSize; ++peerLocalRank)
+            {
+                if (peerLocalRank != localRank) { round.peers.push_back(rank - localRank + peerLocalRank); }
+            }
+            exchangeLists(round.peers, toLocalRank, round.send, comm);
+            round.recv = std::move(toLocalRank);
+
+            // The requests are those of the whole region to the subgroups this rank handles.
+            for (const auto& list : round.send)
+            {
+                mergeInto(handled, list);
+            }
+            for (auto& list : requests)
+            {
+                list.clear();
+            }
+            for (auto node : handled)
+            {
+                requests[subgroupOf(node)].push_back(node);
+            }
+        }
+
+        // Exchange the requests with the partners.
+        auto& exchange = aggregated ? rounds.emplace_back() : rounds.back();
         for (int peerIndex = 0; peerIndex < numGroups; ++peerIndex)
         {
-            if (peerIndex == myIndex) { continue; }
-            int peer = rank + (peerIndex - myIndex) * stride;
-            mpiSendAsync(round.recv[peerIndex].data(), round.recv[peerIndex].size(), peer, 0, mpiRequests, comm);
+            if (peerIndex == myIndex || (aggregated && peerIndex % regionSize != localRank)) { continue; }
+            int partner = aggregated ? peerRank(peerIndex) - localRank + myIndex % regionSize : peerRank(peerIndex);
+            exchange.peers.push_back(partner);
+            exchange.recv.push_back(std::move(requests[peerIndex]));
         }
-        // Merge each received request into the sorted next needed nodes
-        for (int peerIndex = 0; peerIndex < numGroups; ++peerIndex)
+        exchangeLists(exchange.peers, exchange.recv, exchange.send, comm);
+        for (const auto& list : exchange.send)
         {
-            if (peerIndex == myIndex) { continue; }
-            int        peer = rank + (peerIndex - myIndex) * stride;
-            MPI_Status status;
-            MPI_Probe(peer, 0, comm, &status);
-            int count;
-            mpiGetCount<TreeNodeIndex>(&status, &count);
-            auto& request = round.send[peerIndex];
-            request.resize(count);
-            mpiRecvSync(request.data(), count, peer, 0, MPI_STATUS_IGNORE, comm);
-            nextNeeded.insert(nextNeeded.end(), request.begin(), request.end());
-            std::inplace_merge(nextNeeded.begin(), nextNeeded.end() - count, nextNeeded.end());
+            mergeInto(nextNeeded, list); // relay the requested nodes to later rounds
         }
-        MPI_Waitall(int(mpiRequests.size()), mpiRequests.data(), MPI_STATUSES_IGNORE);
         needed.swap(nextNeeded);
         groupSize = stride;
     }
@@ -200,9 +275,9 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
     lists.sendRoundOffsets = lists.recvRoundOffsets = lists.computeRoundOffsets = {0};
     for (auto it = rounds.rbegin(); it != rounds.rend(); ++it)
     {
-        for (int peerIndex = 0; peerIndex < int(it->send.size()); ++peerIndex)
+        for (int peerIndex = 0; peerIndex < int(it->peers.size()); ++peerIndex)
         {
-            int peer = rank + (peerIndex - it->myIndex) * it->stride;
+            int peer = it->peers[peerIndex];
             if (!it->send[peerIndex].empty())
             {
                 lists.sendPeers.push_back(peer);
@@ -218,6 +293,7 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
         }
         addRounds(tree, it->compute, lists, computeIdx);
     }
+
     lists.sendIdx    = std::move(sendIdx);
     lists.recvIdx    = std::move(recvIdx);
     lists.computeIdx = std::move(computeIdx);
