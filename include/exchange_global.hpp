@@ -311,7 +311,7 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
  * @param[inout] globQ           values of all global nodes, own leaves already set
  * @param[in]    upsweepNodes    computes nodes from their children
  * @param[in]    regionExchange  replaces a flagged round, exchanges and computes, called as
- *                               (exec, lists, round, globQ, roundCompute, upsweepNodes),
+ *                               (exec, lists, round, globQ, roundCompute),
  *                               may be nullptr, then flagged rounds use the normal MPI path
  *
  * Each round sends its messages, receives its messages and then computes its nodes.
@@ -365,7 +365,7 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
         {
             if (lists.regionFlags[round])
             {
-                regionExchange(exec, lists, round, globQ, roundCompute, upsweepNodes);
+                regionExchange(exec, lists, round, globQ, roundCompute);
                 continue;
             }
         }

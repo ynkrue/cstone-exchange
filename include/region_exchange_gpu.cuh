@@ -8,7 +8,7 @@
  */
 
 /*! @file
- * @brief Region exchange of the global sweep with NVSHMEM stores and flagged 8-byte units, no MPI and no host sync
+ * @brief Region exchange of the global sweep with NVSHMEM stores of flagged parts of globQ, no MPI and no host sync
  *
  * @author Yannik Rüfenacht <yannik.rue@gmail.com>
  */
@@ -17,140 +17,178 @@
 
 #include <algorithm>
 #include <bit>
-#include <cassert>
+#include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
+#include <cooperative_groups.h>
 #include <mpi.h>
 #include <nvshmem.h>
 
 #include "cstone/cuda/errorcheck.cuh"
+#include "cstone/primitives/math.hpp"
 #include "exchange_global.hpp"
 
 namespace global_sweep
 {
 
-/*! @brief writes the values of the listed nodes as units of a data word and the epoch into a peer's buffer
+//! @brief upper bound of peers per region round (needed for static allocations)
+constexpr int maxRegionPeers = 8;
+
+//! @brief remote stores of one region round per peer, by value because the offsets are on the host
+struct RegionStores
+{
+    int                  numPeers;
+    const TreeNodeIndex* nodes[maxRegionPeers];
+    TreeNodeIndex        numNodes[maxRegionPeers];
+    uint64_t*            peerBuffer[maxRegionPeers];
+};
+
+/*! @brief one region round in a single cooperative launch
  *
- * The buffer holds numNodes * wordsPerNode units. An aligned 8-byte store is a single access, so the receiver
- * sees a data word together with its epoch or sees the old unit.
+ * A packedPart is 8 bytes, the flag of the round in the upper 32 bits and one 32-bit part of globQ in the lower 32
+ * bits. The buffers are indexed like globQ viewed as parts.
  */
-template<class Q>
-__global__ void sendUnitsKernel(const TreeNodeIndex* nodes, TreeNodeIndex numSend, const Q* globQ,
-                                unsigned long long* units, unsigned epoch, int peer)
+template<class Q, class Combine>
+__global__ void regionRoundKernel(RegionStores stores, const TreeNodeIndex* waitNodes, TreeNodeIndex numWait,
+                                  const TreeNodeIndex* computeNodes, TreeNodeIndex numCompute, Q* globQ,
+                                  uint64_t* buffer, uint32_t flag, Combine combine)
 {
-    static_assert(sizeof(Q) % sizeof(unsigned) == 0);
-    constexpr int wordsPerNode = sizeof(Q) / sizeof(unsigned);
+    static_assert(sizeof(Q) % sizeof(uint32_t) == 0);
+    constexpr int partsPerNode = sizeof(Q) / sizeof(uint32_t);
 
-    const unsigned*     src = reinterpret_cast<const unsigned*>(globQ);
-    unsigned long long* dst = reinterpret_cast<unsigned long long*>(nvshmem_ptr(units, peer));
-    assert(dst);
-    long stride = long(gridDim.x) * blockDim.x;
-    for (long i = long(blockIdx.x) * blockDim.x + threadIdx.x; i < long(numSend) * wordsPerNode; i += stride)
+    uint32_t*   globParts = reinterpret_cast<uint32_t*>(globQ);
+    std::size_t tid       = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    std::size_t stride    = std::size_t(gridDim.x) * blockDim.x;
+
+    // store the parts of the listed nodes, each packed with the flag, into the buffer of each peer
+    for (int peer = 0; peer < stores.numPeers; ++peer)
     {
-        long node = nodes[i / wordsPerNode];
-        long word = node * wordsPerNode + i % wordsPerNode;
-        *reinterpret_cast<volatile unsigned long long*>(dst + word) =
-            (static_cast<unsigned long long>(epoch) << 32) | src[word];
+        for (std::size_t i = tid; i < std::size_t(stores.numNodes[peer]) * partsPerNode; i += stride)
+        {
+            std::size_t node       = stores.nodes[peer][i / partsPerNode];
+            std::size_t part       = node * partsPerNode + i % partsPerNode;
+            uint64_t    packedPart = uint64_t(flag) << 32 | globParts[part];
+            // an aligned 8-byte store is a single access
+            *reinterpret_cast<volatile uint64_t*>(stores.peerBuffer[peer] + part) = packedPart;
+        }
     }
-}
 
-//! @brief waits for the units of the listed nodes to carry the epoch and copies their data words into globQ
-template<class Q>
-__global__ void receiveUnitsKernel(const TreeNodeIndex* nodes, TreeNodeIndex numRecv, Q* globQ,
-                                   const unsigned long long* units, unsigned epoch)
-{
-    constexpr int wordsPerNode = sizeof(Q) / sizeof(unsigned);
-
-    unsigned* dst    = reinterpret_cast<unsigned*>(globQ);
-    long      stride = long(gridDim.x) * blockDim.x;
-    for (long i = long(blockIdx.x) * blockDim.x + threadIdx.x; i < long(numRecv) * wordsPerNode; i += stride)
+    // wait until for all requested nodes on the flag
+    for (std::size_t i = tid; i < std::size_t(numWait) * partsPerNode; i += stride)
     {
-        long               node = nodes[i / wordsPerNode];
-        long               word = node * wordsPerNode + i % wordsPerNode;
-        unsigned long long unit;
+        std::size_t node = waitNodes[i / partsPerNode];
+        std::size_t part = node * partsPerNode + i % partsPerNode;
+        uint64_t    packedPart;
         do
         {
-            unit = *reinterpret_cast<const volatile unsigned long long*>(units + word);
-        } while (unsigned(unit >> 32) != epoch);
-        dst[word] = unsigned(unit);
+            packedPart = *reinterpret_cast<const volatile uint64_t*>(buffer + part);
+        } while (uint32_t(packedPart >> 32) != flag);
+        globParts[part] = uint32_t(packedPart);
+    }
+
+    // compute the nodes
+    cooperative_groups::this_grid().sync();
+    for (std::size_t i = tid; i < std::size_t(numCompute) * Combine::numLanes; i += stride)
+    {
+        combine(computeNodes[i / Combine::numLanes], i % Combine::numLanes, globQ);
     }
 }
 
-/*! @brief region exchange for globalSweep, the ranks of a region share a node
+/*! @brief exchanges and computes the region rounds of globalSweep with direct stores between the GPUs of a node
  *
- * Owns the symmetric unit buffers, one per flagged round. globQ is the span passed to the call. Construction
- * and destruction are collective. A rank stores the nodes its peers requested into the unit buffer of each peer, with
- * the epoch of the round in the upper half of every unit. The receiver kernel waits for the epoch of its requested
- * nodes, writes them into globQ and the compute follows on the stream. There is no fence and no signal. Units of one
- * round are indexed by the global node, which one sender writes per receiver. Rounds use different buffers. The next
- * sweep reuses a buffer, which needs a barrier between sweeps as the other buffers do. NVSHMEM is initialized on the
- * ranks of one node, so that the PE numbers are the ranks of the node. The region is on the node and its ranks are
- * consecutive in comm.
+ * The ranks of a region share a node and are consecutive in comm, and NVSHMEM runs on the ranks of that node.
+ * Every region round has its own buffer in one symmetric scratch allocation. A rank writes the nodes its peers
+ * requested straight into their buffers and marks each part with the flag of the round. One cooperative kernel per
+ * round stores, waits and computes the round with combine(node, lane, globQ) for each of the Combine::numLanes lanes of
+ * a node. Construction and destruction are collective. Consecutive sweeps need a barrier, as the MPI buffers do.
  */
-template<class Q>
+template<class Q, class Combine>
 class RegionExchangeGpu
 {
-    static constexpr int wordsPerNode = sizeof(Q) / sizeof(unsigned);
+    static constexpr int partsPerNode = sizeof(Q) / sizeof(uint32_t);
+    static constexpr int numThreads   = 256;
 
 public:
-    RegionExchangeGpu(TreeNodeIndex numNodes, MPI_Comm comm)
+    RegionExchangeGpu(TreeNodeIndex numNodes, MPI_Comm comm, Combine combine)
         : numNodes_(numNodes)
+        , combine_(combine)
     {
+        // a grid sync needs all blocks of the launch resident at once
+        int device, numSms, blocksPerSm;
+        checkGpuErrors(cudaGetDevice(&device));
+        checkGpuErrors(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device));
+        checkGpuErrors(
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm,     <Q, Combine>, numThreads, 0));
+        residentBlocks_ = numSms * blocksPerSm;
+
         int rank, numRanks;
         MPI_Comm_rank(comm, &rank);
         MPI_Comm_size(comm, &numRanks);
-        regionFirst_ = rank - nvshmem_my_pe();
-        // every flagged round at least halves the group, so there are at most log2(numRanks) of them
-        int numFlagged = std::bit_width(unsigned(numRanks));
-        units_         = static_cast<unsigned long long*>(
-            nvshmem_calloc(std::size_t(numFlagged) * numNodes * wordsPerNode, sizeof(unsigned long long)));
-        epochs_.assign(numFlagged, 0);
+        // the comm rank of PE 0
+        firstPeRank_ = rank - nvshmem_my_pe();
+        // every region round at least halves the group, so there are at most log2(numRanks) of them
+        int numRegionRounds = std::bit_width(uint32_t(numRanks));
+        scratch_            = static_cast<uint64_t*>(
+            nvshmem_calloc(std::size_t(numRegionRounds) * numNodes * partsPerNode, sizeof(uint64_t)));
+        sweepCounts_.assign(numRegionRounds, 0);
     }
 
-    ~RegionExchangeGpu() { nvshmem_free(units_); }
+    ~RegionExchangeGpu() { nvshmem_free(scratch_); }
 
     RegionExchangeGpu(const RegionExchangeGpu&)            = delete;
     RegionExchangeGpu& operator=(const RegionExchangeGpu&) = delete;
 
-    /*! @brief sends the requested nodes of the round to the region, receives the own ones and computes the round */
-    template<class Exec, class UpsweepNodes>
+    //! @brief stores the requested nodes of the round to the peers, waits for the own ones and computes the round
+    template<class Exec>
     void operator()(Exec exec, const SweepLists<Exec>& lists, int round, std::span<Q> globQ,
-                    std::span<const TreeNodeIndex> roundCompute, UpsweepNodes&& upsweepNodes)
+                    std::span<const TreeNodeIndex> roundCompute)
     {
-        // the number of flagged rounds before this one is the same on all ranks, the round index is not
-        int k = round - int(std::count(lists.regionFlags.begin(), lists.regionFlags.begin() + round, 0));
-        assert(k < int(epochs_.size()));
-        unsigned            epoch = ++epochs_[k];
-        unsigned long long* units = units_ + std::size_t(k) * numNodes_ * wordsPerNode;
+        // number of region rounds before current round is consistent across ranks
+        int      regionRound = round - int(std::count(lists.regionFlags.begin(), lists.regionFlags.begin() + round, 0));
+        uint32_t flag        = ++sweepCounts_[regionRound];
+        uint64_t* buffer     = scratch_ + std::size_t(regionRound) * numNodes_ * partsPerNode;
 
-        constexpr int numThreads = 256;
-        for (TreeNodeIndex m = lists.sendRoundOffsets[round]; m < lists.sendRoundOffsets[round + 1]; ++m)
+        RegionStores  stores{};
+        TreeNodeIndex firstPeer = lists.sendRoundOffsets[round];
+        stores.numPeers         = lists.sendRoundOffsets[round + 1] - firstPeer;
+        if (stores.numPeers > maxRegionPeers) { throw std::logic_error("too many peers in a region round"); }
+
+        std::size_t maxThreads = 1; // threads needed by the largest of the store, wait and compute loops
+        for (int peer = 0; peer < stores.numPeers; ++peer)
         {
-            TreeNodeIndex numSend = lists.sendOffsets[m + 1] - lists.sendOffsets[m];
-            int           blocks  = (numSend * wordsPerNode + numThreads - 1) / numThreads;
-            sendUnitsKernel<<<blocks, numThreads, 0, exec>>>(rawPtr(lists.sendIdx) + lists.sendOffsets[m], numSend,
-                                                             globQ.data(), units, epoch,
-                                                             lists.sendPeers[m] - regionFirst_);
-            checkGpuErrors(cudaGetLastError());
+            TreeNodeIndex listIndex = firstPeer + peer;
+            int           peerPe    = lists.sendPeers[listIndex] - firstPeRank_;
+            stores.nodes[peer]      = rawPtr(lists.sendIdx) + lists.sendOffsets[listIndex];
+            stores.numNodes[peer]   = lists.sendOffsets[listIndex + 1] - lists.sendOffsets[listIndex];
+            stores.peerBuffer[peer] = static_cast<uint64_t*>(nvshmem_ptr(buffer, peerPe));
+            maxThreads              = std::max(maxThreads, std::size_t(stores.numNodes[peer]) * partsPerNode);
         }
 
-        TreeNodeIndex first = lists.recvOffsets[lists.recvRoundOffsets[round]];
-        TreeNodeIndex last  = lists.recvOffsets[lists.recvRoundOffsets[round + 1]];
-        if (last > first)
-        {
-            int blocks = ((last - first) * wordsPerNode + numThreads - 1) / numThreads;
-            receiveUnitsKernel<<<blocks, numThreads, 0, exec>>>(rawPtr(lists.recvIdx) + first, last - first,
-                                                                globQ.data(), units, epoch);
-            checkGpuErrors(cudaGetLastError());
-        }
-        upsweepNodes(roundCompute, globQ.data());
+        TreeNodeIndex        waitOffset = lists.recvOffsets[lists.recvRoundOffsets[round]];
+        const TreeNodeIndex* waitNodes  = rawPtr(lists.recvIdx) + waitOffset;
+        TreeNodeIndex        numWait    = lists.recvOffsets[lists.recvRoundOffsets[round + 1]] - waitOffset;
+        TreeNodeIndex        numCompute = roundCompute.size();
+        maxThreads =
+            std::max({maxThreads, std::size_t(numWait) * partsPerNode, std::size_t(numCompute) * Combine::numLanes});
+
+        // a cooperative launch keeps all blocks resident, which the grid sync needs
+        cudaLaunchAttribute cooperative;
+        cooperative.id               = cudaLaunchAttributeCooperative;
+        cooperative.val.cooperative  = 1;
+        unsigned           numBlocks = std::min<std::size_t>(residentBlocks_, iceil(maxThreads, numThreads));
+        cudaLaunchConfig_t config{numBlocks, numThreads, 0, exec, &cooperative, 1};
+        checkGpuErrors(cudaLaunchKernelEx(&config, regionRoundKernel<Q, Combine>, stores, waitNodes, numWait,
+                                          roundCompute.data(), numCompute, globQ.data(), buffer, flag, combine_));
     }
 
 private:
     TreeNodeIndex         numNodes_;
-    int                   regionFirst_;
-    unsigned long long*   units_;
-    std::vector<unsigned> epochs_;
+    Combine               combine_;
+    int                   residentBlocks_;
+    int                   firstPeRank_;
+    uint64_t*             scratch_;
+    std::vector<uint32_t> sweepCounts_;
 };
 
 } // namespace global_sweep

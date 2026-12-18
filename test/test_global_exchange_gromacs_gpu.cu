@@ -17,22 +17,34 @@ using cstone::TreeNodeIndex;
 constexpr int numComponents = Q{}.size();
 constexpr int numThreads    = std::bit_ceil(unsigned(numComponents));
 
+// Sums one component of the children of a node, the lanes are the components.
+struct SumParentsNode
+{
+    static constexpr int numLanes = numComponents;
+
+    const TreeNodeIndex* childOffsets;
+
+    __device__ void operator()(TreeNodeIndex node, int component, Q* quantities) const
+    {
+        TreeNodeIndex firstChild = childOffsets[node];
+        if (firstChild == 0) { return; }
+
+        double sum = 0;
+        for (int child = 0; child < 8; ++child)
+        {
+            sum += quantities[firstChild + child][component];
+        }
+        quantities[node][component] = sum;
+    }
+};
+
 // Each block sums the children of node first + blockIdx.x, or of nodes[blockIdx.x] if nodes is given, one thread per
 // component.
 __global__ void sumParents(TreeNodeIndex first, const TreeNodeIndex* nodes, const TreeNodeIndex* childOffsets,
                            Q* quantities)
 {
-    TreeNodeIndex node       = nodes ? nodes[blockIdx.x] : first + blockIdx.x;
-    TreeNodeIndex firstChild = childOffsets[node];
-    if (firstChild == 0 || threadIdx.x >= numComponents) { return; }
-
-    const double* childQuantities = reinterpret_cast<const double*>(quantities);
-    double        sum             = 0;
-    for (int child = 0; child < 8; ++child)
-    {
-        sum += childQuantities[std::size_t(firstChild + child) * numComponents + threadIdx.x];
-    }
-    reinterpret_cast<double*>(quantities)[std::size_t(node) * numComponents + threadIdx.x] = sum;
+    if (threadIdx.x >= numComponents) { return; }
+    SumParentsNode{childOffsets}(nodes ? nodes[blockIdx.x] : first + blockIdx.x, threadIdx.x, quantities);
 }
 } // namespace
 
@@ -102,7 +114,8 @@ int main(int argc, char** argv)
             sumParents<<<nodes.size(), numThreads, 0, exec>>>(0, nodes.data(), childOffsets, quantities);
             checkGpuErrors(cudaGetLastError());
         };
-        global_sweep::RegionExchangeGpu<Q> regionExchange(gOctreeView.numNodes, MPI_COMM_WORLD);
+        global_sweep::RegionExchangeGpu<Q, SumParentsNode> regionExchange(gOctreeView.numNodes, MPI_COMM_WORLD,
+                                                                          {gOctreeAccView.childOffsets});
         status = global_sweep::testGlobalExchange<cstone::DeviceVector, Q>(exec, gOctreeView, gOctreeAccView,
                                                                            assignment, upsweepFunction, upsweepNodes,
                                                                            regionExchange, steps, MPI_COMM_WORLD);

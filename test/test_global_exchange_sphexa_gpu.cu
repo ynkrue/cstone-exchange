@@ -16,6 +16,17 @@ using cstone::TreeNodeIndex;
 
 constexpr int numThreads = 256;
 
+// Combines the center of a node from its children, one lane per node.
+struct CombineCenterNode
+{
+    static constexpr int numLanes = 1;
+
+    const TreeNodeIndex* childOffsets;
+
+    __device__ void operator()(TreeNodeIndex node, int, Center* centers) const
+    { centers[node] = cstone::CombineSourceCenter<double>{}(node, childOffsets[node], centers); }
+};
+
 // Same as upsweepCentersKernel of cstone, for the nodes of an index list.
 __global__ void upsweepCenterNodesKernel(const TreeNodeIndex* nodes, TreeNodeIndex numNodes,
                                          const TreeNodeIndex* childOffsets, Center* centers)
@@ -23,8 +34,7 @@ __global__ void upsweepCenterNodesKernel(const TreeNodeIndex* nodes, TreeNodeInd
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= numNodes) return;
 
-    TreeNodeIndex node = nodes[i];
-    centers[node]      = cstone::CombineSourceCenter<double>{}(node, childOffsets[node], centers);
+    CombineCenterNode{childOffsets}(nodes[i], 0, centers);
 }
 
 } // namespace
@@ -86,7 +96,8 @@ int main(int argc, char** argv)
                 nodes.data(), nodes.size(), childOffsets, centers);
             checkGpuErrors(cudaGetLastError());
         };
-        global_sweep::RegionExchangeGpu<Center> centerExchange(gOctreeView.numNodes, MPI_COMM_WORLD);
+        global_sweep::RegionExchangeGpu<Center, CombineCenterNode> centerExchange(gOctreeView.numNodes, MPI_COMM_WORLD,
+                                                                                  {gOctreeAccView.childOffsets});
         status = global_sweep::testGlobalExchangeSphexa<cstone::DeviceVector>(
             exec, gOctreeView, gOctreeAccView, assignment, bucketSize, upsweepCenters, upsweepCenterNodes,
             centerExchange, steps, MPI_COMM_WORLD);
