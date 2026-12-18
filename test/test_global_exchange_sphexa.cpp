@@ -41,9 +41,9 @@ int main(int argc, char** argv)
                 centers[node] = cstone::CombineSourceCenter<double>{}(node, childOffsets[node], centers);
             }
         };
-        status = global_sweep::testGlobalExchangeSphexa<std::vector>(cstone::execution::cpu, gOctreeView, gOctreeView,
-                                                                     assignment, bucketSize, upsweepCenters,
-                                                                     upsweepCenterNodes, steps, MPI_COMM_WORLD);
+        status = global_sweep::testGlobalExchangeSphexa<std::vector>(
+            cstone::execution::cpu, gOctreeView, gOctreeView, assignment, bucketSize, upsweepCenters,
+            upsweepCenterNodes, nullptr, steps, MPI_COMM_WORLD);
     }
     catch (const std::logic_error& error)
     {

@@ -6,6 +6,7 @@
 #include "cstone/focus/source_center_gpu.h"
 #include "cstone/primitives/math.hpp"
 
+#include "region_exchange_gpu.cuh"
 #include "test_global_exchange_sphexa.hpp"
 
 namespace
@@ -38,6 +39,13 @@ int main(int argc, char** argv)
     int myRank, numRanks;
     MPI_Comm_rank(MPI_COMM_WORLD, &myRank);
     MPI_Comm_size(MPI_COMM_WORLD, &numRanks);
+
+    // every node is its own NVSHMEM job, the PE numbers are the ranks of the node
+    MPI_Comm nodeComm;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, myRank, MPI_INFO_NULL, &nodeComm);
+    nvshmemx_init_attr_t attr = NVSHMEMX_INIT_ATTR_INITIALIZER;
+    nvshmemx_set_attr_mpi_comm_args(&nodeComm, &attr);
+    nvshmemx_init_attr(NVSHMEMX_INIT_WITH_MPI_COMM, &attr);
 
     const int         steps       = argc > 1 ? std::atoi(argv[1]) : 10;
     const std::size_t keysPerRank = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : std::size_t(1) << 16;
@@ -78,14 +86,17 @@ int main(int argc, char** argv)
                 nodes.data(), nodes.size(), childOffsets, centers);
             checkGpuErrors(cudaGetLastError());
         };
+        global_sweep::RegionExchangeGpu<Center> centerExchange(gOctreeView.numNodes, MPI_COMM_WORLD);
         status = global_sweep::testGlobalExchangeSphexa<cstone::DeviceVector>(
-            exec, gOctreeView, gOctreeAccView, assignment, bucketSize, upsweepCenters, upsweepCenterNodes, steps,
-            MPI_COMM_WORLD);
+            exec, gOctreeView, gOctreeAccView, assignment, bucketSize, upsweepCenters, upsweepCenterNodes,
+            centerExchange, steps, MPI_COMM_WORLD);
     }
     catch (const std::logic_error& error)
     {
         if (myRank == 0) { std::fprintf(stderr, "%s\n", error.what()); }
     }
+    nvshmem_finalize();
+    MPI_Comm_free(&nodeComm);
     MPI_Finalize();
     return status;
 }

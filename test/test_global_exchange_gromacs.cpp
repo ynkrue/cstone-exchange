@@ -44,8 +44,8 @@ int main(int argc, char** argv)
             }
         };
         status = global_sweep::testGlobalExchange<std::vector, Q>(cstone::execution::cpu, gOctreeView, gOctreeView,
-                                                                  assignment, upsweepFunction, upsweepNodes, steps,
-                                                                  MPI_COMM_WORLD);
+                                                                  assignment, upsweepFunction, upsweepNodes, nullptr,
+                                                                  steps, MPI_COMM_WORLD);
     }
     catch (const std::logic_error& error)
     {

@@ -51,11 +51,12 @@ makeIrregularTree(int numRanks, std::size_t keysPerRank, unsigned bucketSize, st
 }
 
 // Compare the sweep with Allgatherv and a full upsweep for the mass centers.
-template<template<class...> class Vector, class Exec, class Key, class UpsweepCenters, class UpsweepCenterNodes>
+template<template<class...> class Vector, class Exec, class Key, class UpsweepCenters, class UpsweepCenterNodes,
+         class CenterExchange>
 int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, cstone::OctreeView<const Key> gOctreeAcc,
                              const cstone::SfcAssignment<Key>& assignment, unsigned bucketSize,
-                             UpsweepCenters upsweepCenters, UpsweepCenterNodes upsweepCenterNodes, int steps,
-                             MPI_Comm comm)
+                             UpsweepCenters upsweepCenters, UpsweepCenterNodes upsweepCenterNodes,
+                             CenterExchange&& centerExchange, int steps, MPI_Comm comm)
 {
     using Center = cstone::SourceCenterType<double>;
     using cstone::TreeNodeIndex;
@@ -129,7 +130,7 @@ int testGlobalExchangeSphexa(Exec exec, cstone::OctreeView<const Key> gOctree, c
         cstone::scatter(exec, ownedLeavesAcc, gLeafCenters.data(), globCenters.data());
         globalSweep(exec, lists, std::span<Center>(globCenters.data(), globCenters.size()),
                     {sendCenters.data(), sendCenters.size()}, {recvCenters.data(), recvCenters.size()},
-                    upsweepCenterNodes, 0, comm);
+                    upsweepCenterNodes, centerExchange, 0, comm);
         times[3 * step + 2] = MPI_Wtime() - start;
 
         // correctness check

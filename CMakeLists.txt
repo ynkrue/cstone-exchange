@@ -13,6 +13,9 @@ set(SPHEXA_SOURCE_DIR "${PROJECT_SOURCE_DIR}/extern/sphexa" CACHE PATH "SPH-EXA 
 set(gromacs_include "${GROMACS_SOURCE_DIR}/src/external/exafmm/external/cornerstone-octree/include")
 set(sphexa_include "${SPHEXA_SOURCE_DIR}/domain/include")
 
+set(NVSHMEM_HOME /user-environment/env/default CACHE PATH "NVSHMEM install prefix")
+file(GLOB GTL_LIB_DIR /user-environment/linux-neoverse_v2/cray-gtl-*/lib) # not in the uenv view
+
 foreach(fork IN ITEMS gromacs sphexa)
     if(NOT EXISTS "${${fork}_include}/cstone/focus/octree_focus_mpi.hpp")
         message(FATAL_ERROR "Missing ${fork} Cornerstone headers in ${${fork}_include}")
@@ -44,5 +47,12 @@ foreach(fork IN ITEMS gromacs sphexa)
         target_include_directories(${target} PRIVATE include "${${fork}_include}")
         target_compile_features(${target} PRIVATE cxx_std_20 cuda_std_20)
         target_link_libraries(${target} PRIVATE MPI::MPI_CXX OpenMP::OpenMP_CXX)
+        if(name MATCHES "_gpu$")
+            target_include_directories(${target} PRIVATE "${NVSHMEM_HOME}/include")
+            target_link_directories(${target} PRIVATE "${NVSHMEM_HOME}/lib" ${GTL_LIB_DIR})
+            target_link_libraries(${target} PRIVATE nvshmem_host nvshmem_device mpi_gtl_cuda)
+            target_link_options(${target} PRIVATE "LINKER:-rpath=${GTL_LIB_DIR}")
+            set_target_properties(${target} PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+        endif()
     endforeach()
 endforeach()

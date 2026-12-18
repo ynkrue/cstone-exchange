@@ -39,6 +39,7 @@ using namespace cstone;
  * The send and recv offsets map each message to its contiguous set of nodes.
  * The round offsets are indexed by round and point to its messages,
  * or to its nodes for the compute list.
+ * A region flag marks a round whose messages stay inside a region, handled by the region exchange.
  */
 template<class Exec>
 struct SweepLists
@@ -49,6 +50,7 @@ struct SweepLists
     std::vector<int>           sendPeers, recvPeers;
     std::vector<TreeNodeIndex> sendOffsets, recvOffsets;
     std::vector<TreeNodeIndex> sendRoundOffsets, recvRoundOffsets, computeRoundOffsets;
+    std::vector<char>          regionFlags;
     AccVector<TreeNodeIndex>   sendIdx, recvIdx, computeIdx;
 };
 
@@ -135,6 +137,7 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
         std::vector<int>                        peers;
         std::vector<std::vector<TreeNodeIndex>> send, recv;
         std::vector<TreeNodeIndex>              compute;
+        char                                    regionFlag = 0;
     };
 
     std::deque<Round>          rounds; // keeps references valid when the exchange round is added
@@ -172,6 +175,7 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
         auto& round = rounds.emplace_back();
         // Rounds whose messages stay inside a region, the intra-region round of an aggregated round or a round
         // with a group inside one region. A group of one rank has no messages.
+        round.regionFlag = regionSize > 1 && groupSize > 1;
 
         // One request list per peer.
         std::vector<std::vector<TreeNodeIndex>> requests(numGroups);
@@ -273,6 +277,7 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
     lists.recvPeers.clear();
     lists.sendOffsets = lists.recvOffsets = {0};
     lists.sendRoundOffsets = lists.recvRoundOffsets = lists.computeRoundOffsets = {0};
+    lists.regionFlags.clear();
     for (auto it = rounds.rbegin(); it != rounds.rend(); ++it)
     {
         for (int peerIndex = 0; peerIndex < int(it->peers.size()); ++peerIndex)
@@ -291,7 +296,9 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
                 lists.recvOffsets.push_back(recvIdx.size());
             }
         }
+        lists.regionFlags.push_back(it->regionFlag); // the messages go with the first sweep round
         addRounds(tree, it->compute, lists, computeIdx);
+        lists.regionFlags.resize(lists.computeRoundOffsets.size() - 1, 0);
     }
 
     lists.sendIdx    = std::move(sendIdx);
@@ -301,15 +308,20 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
 
 /*! @brief exchange and compute the global nodes of this rank round by round
  *
- * @param[inout] globQ         values of all global nodes, own leaves already set
- * @param[in]    upsweepNodes  computes nodes from their children
+ * @param[inout] globQ           values of all global nodes, own leaves already set
+ * @param[in]    upsweepNodes    computes nodes from their children
+ * @param[in]    regionExchange  replaces a flagged round, exchanges and computes, called as
+ *                               (exec, lists, round, globQ, roundCompute, upsweepNodes),
+ *                               may be nullptr, then flagged rounds use the normal MPI path
  *
  * Each round sends its messages, receives its messages and then computes its nodes.
  * All receives are posted up front. The compute-only rounds have no messages.
+ * Flagged rounds post no MPI receives, the region exchange delivers their nodes.
  */
-template<class Exec, class Q, class UpsweepNodes>
+template<class Exec, class Q, class UpsweepNodes, class RegionExchange>
 void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, std::span<Q> sendBuf,
-                 std::span<Q> recvBuf, UpsweepNodes&& upsweepNodes, int tag, MPI_Comm comm)
+                 std::span<Q> recvBuf, UpsweepNodes&& upsweepNodes, RegionExchange&& regionExchange, int tag,
+                 MPI_Comm comm)
 {
     assert(sendBuf.size() >= lists.sendIdx.size());
     assert(recvBuf.size() >= lists.recvIdx.size());
@@ -317,7 +329,9 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
     std::span<const TreeNodeIndex> sendIdx(rawPtr(lists.sendIdx), lists.sendIdx.size());
     std::span<const TreeNodeIndex> recvIdx(rawPtr(lists.recvIdx), lists.recvIdx.size());
     std::span<const TreeNodeIndex> computeIdx(rawPtr(lists.computeIdx), lists.computeIdx.size());
-    int                            numRounds = int(lists.sendRoundOffsets.size()) - 1;
+    int                            numRounds = int(lists.computeRoundOffsets.size()) - 1;
+
+    constexpr bool haveRegionExchange = !std::is_same_v<std::decay_t<RegionExchange>, std::nullptr_t>;
 
     // the entries [first, last) of a list with the given offsets, as an offset and a count
     auto range = [](const std::vector<TreeNodeIndex>& offsets, TreeNodeIndex first, TreeNodeIndex last)
@@ -325,16 +339,38 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
 
     // post all receives first
     std::vector<MPI_Request> recvRequests, sendRequests;
-    for (std::size_t m = 0; m < lists.recvPeers.size(); ++m)
+    for (int round = 0; round < numRounds; ++round)
     {
-        auto [offset, count] = range(lists.recvOffsets, m, m + 1);
-        mpiRecvAsync(recvBuf.data() + offset, count, lists.recvPeers[m], tag, recvRequests, comm);
+        for (TreeNodeIndex m = lists.recvRoundOffsets[round]; m < lists.recvRoundOffsets[round + 1]; ++m)
+        {
+            auto [offset, count] = range(lists.recvOffsets, m, m + 1);
+            if (haveRegionExchange && lists.regionFlags[round])
+            {
+                recvRequests.push_back(MPI_REQUEST_NULL); // null request to keep message mapping
+            }
+            else
+            {
+                mpiRecvAsync(recvBuf.data() + offset, count, lists.recvPeers[m], tag, recvRequests, comm);
+            }
+        }
     }
 
     for (int round = 0; round < numRounds; ++round)
     {
-        // the messages of a round are contiguous
         TreeNodeIndex sendFirst = lists.sendRoundOffsets[round], sendLast = lists.sendRoundOffsets[round + 1];
+        TreeNodeIndex recvFirst = lists.recvRoundOffsets[round], recvLast = lists.recvRoundOffsets[round + 1];
+        auto [computeOffset, computeCount] = range(lists.computeRoundOffsets, round, round + 1);
+        auto roundCompute                  = computeIdx.subspan(computeOffset, computeCount);
+        if constexpr (haveRegionExchange)
+        {
+            if (lists.regionFlags[round])
+            {
+                regionExchange(exec, lists, round, globQ, roundCompute, upsweepNodes);
+                continue;
+            }
+        }
+
+        // the messages of a round are contiguous
         if (sendFirst != sendLast)
         {
             auto [offset, count] = range(lists.sendOffsets, sendFirst, sendLast);
@@ -346,17 +382,13 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
                 mpiSendAsync(sendBuf.data() + mOffset, mCount, lists.sendPeers[m], tag, sendRequests, comm);
             }
         }
-
-        TreeNodeIndex recvFirst = lists.recvRoundOffsets[round], recvLast = lists.recvRoundOffsets[round + 1];
         if (recvFirst != recvLast)
         {
             auto [offset, count] = range(lists.recvOffsets, recvFirst, recvLast);
             MPI_Waitall(recvLast - recvFirst, recvRequests.data() + recvFirst, MPI_STATUSES_IGNORE);
             scatter(exec, recvIdx.subspan(offset, count), recvBuf.data() + offset, globQ.data());
         }
-
-        auto [offset, count] = range(lists.computeRoundOffsets, round, round + 1);
-        upsweepNodes(computeIdx.subspan(offset, count), globQ.data());
+        upsweepNodes(roundCompute, globQ.data());
     }
 
     // Finish device access before the next sweep reuses the buffers.

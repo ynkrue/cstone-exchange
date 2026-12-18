@@ -36,6 +36,7 @@ inline cstone::SfcAssignment<unsigned> makeEqualSegmentTree(int numRanks, std::v
     return cstone::makeSfcAssignment(numRanks, std::vector<unsigned>(cstone::nNodes(globalLeaves), 1),
                                      globalLeaves.data());
 }
+
 // Number of ranks that share a node with this rank.
 inline int countRanksPerNode(MPI_Comm comm)
 {
@@ -87,10 +88,11 @@ makeCheckNodes(cstone::OctreeView<const Key> gOctree, const cstone::SfcAssignmen
 }
 
 // Compare the sweep with Allgather and a full upsweep.
-template<template<class...> class Vector, class Q, class Exec, class Key, class UpsweepFunction, class UpsweepNodes>
+template<template<class...> class Vector, class Q, class Exec, class Key, class UpsweepFunction, class UpsweepNodes,
+         class RegionExchange>
 int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone::OctreeView<const Key> gOctreeAcc,
                        const cstone::SfcAssignment<Key>& assignment, UpsweepFunction upsweepFunction,
-                       UpsweepNodes upsweepNodes, int steps, MPI_Comm comm)
+                       UpsweepNodes upsweepNodes, RegionExchange&& regionExchange, int steps, MPI_Comm comm)
 {
     if (steps <= 0) { throw std::invalid_argument("The step count must be positive"); }
 
@@ -111,7 +113,8 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
     const auto targets    = std::span(checkNodes).subspan(leafCount); // owned leaves are already available
 
     /// Global Exchange
-    const int        regionSize = countRanksPerNode(comm);
+    const int regionSize = countRanksPerNode(comm);
+
     SweepLists<Exec> lists;
     createSweepLists(exec, gOctree, assignment, targets, lists, regionSize, comm); // untimed warm-up
     MPI_Barrier(comm);
@@ -153,7 +156,7 @@ int testGlobalExchange(Exec exec, cstone::OctreeView<const Key> gOctree, cstone:
         const double sweepStart = MPI_Wtime();
         cstone::scatter(exec, ownedLeavesAcc, gLeafQLoc.data(), globQ.data());
         globalSweep(exec, lists, std::span<Q>(globQ.data(), globQ.size()), {sendBuf.data(), sendBuf.size()},
-                    {recvBuf.data(), recvBuf.size()}, upsweepNodes, tag, comm);
+                    {recvBuf.data(), recvBuf.size()}, upsweepNodes, regionExchange, tag, comm);
         sweepTime[step] = MPI_Wtime() - sweepStart;
 
         // correctness check
