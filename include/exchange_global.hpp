@@ -51,7 +51,7 @@ struct SweepLists
     AccVector<TreeNodeIndex>   sendIdx, recvIdx, computeIdx;
 };
 
-//! @brief adds one compute-only round for all levels of the given nodes
+//! @brief closes one setup round in sweep order and splits compute nodes by tree level
 template<class Exec, class KeyType>
 void addRounds(OctreeView<const KeyType> tree, std::span<const TreeNodeIndex> nodes, SweepLists<Exec>& lists,
                std::vector<TreeNodeIndex>& computeIdx)
@@ -77,10 +77,10 @@ void addRounds(OctreeView<const KeyType> tree, std::span<const TreeNodeIndex> no
  * @param[in]  targets  global node indices requested by this rank
  * @param[out] lists    sweep lists, reuses the capacity of the previous lists
  *
- * Each round groups up to eight ranks, or a larger prime factor of the rank count.
- * Walk the sweep rounds backwards. In a previous round either a peer owns the node
- * and sends it or the node must be computed here. Requests received from peers
- * become sends in the sweep.
+ * Builds the lists backwards from targets, grouping ranks into rounds of up to 8 groups,
+ * so each rank has up to about 8 partners per round.
+ * A node must either be requested from its owner or computed locally. Requests received during
+ * setup become sends during the sweep.
  */
 template<class Exec, class KeyType>
 void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<KeyType>& assignment,
@@ -141,12 +141,7 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
             assert(keyEnd <= assignment[groupStart + groupSize]);
             if (groupSize > 1)
             {
-                int peerIndex = 0;
-                while (peerIndex + 1 < numGroups &&
-                       assignment[groupStart + (peerIndex + 1) * stride] <= keyStart)
-                {
-                    ++peerIndex;
-                }
+                int peerIndex = (assignment.findRank(keyStart) - groupStart) / stride;
                 if (keyEnd <= assignment[groupStart + (peerIndex + 1) * stride])
                 {
                     if (peerIndex == myIndex) { nextNeeded.push_back(node); }
@@ -233,8 +228,8 @@ void createSweepLists(Exec, OctreeView<const KeyType> tree, const SfcAssignment<
  * @param[inout] globQ         values of all global nodes, own leaves already set
  * @param[in]    upsweepNodes  computes nodes from their children
  *
- * Each round sends its messages, receives its messages and computes its nodes.
- * The local rounds only compute.
+ * Each round sends its messages, receives its messages and then computes its nodes.
+ * All receives are posted up front. The compute-only rounds have no messages.
  */
 template<class Exec, class Q, class UpsweepNodes>
 void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, std::span<Q> sendBuf,
@@ -248,12 +243,16 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
     std::span<const TreeNodeIndex> computeIdx(rawPtr(lists.computeIdx), lists.computeIdx.size());
     int                            numRounds = int(lists.sendRoundOffsets.size()) - 1;
 
+    // the entries [first, last) of a list with the given offsets, as an offset and a count
+    auto range = [](const std::vector<TreeNodeIndex>& offsets, TreeNodeIndex first, TreeNodeIndex last)
+    { return std::pair{offsets[first], offsets[last] - offsets[first]}; };
+
     // post all receives first
     std::vector<MPI_Request> recvRequests, sendRequests;
     for (std::size_t m = 0; m < lists.recvPeers.size(); ++m)
     {
-        mpiRecvAsync(recvBuf.data() + lists.recvOffsets[m], lists.recvOffsets[m + 1] - lists.recvOffsets[m],
-                     lists.recvPeers[m], tag, recvRequests, comm);
+        auto [offset, count] = range(lists.recvOffsets, m, m + 1);
+        mpiRecvAsync(recvBuf.data() + offset, count, lists.recvPeers[m], tag, recvRequests, comm);
     }
 
     for (int round = 0; round < numRounds; ++round)
@@ -262,29 +261,26 @@ void globalSweep(Exec exec, const SweepLists<Exec>& lists, std::span<Q> globQ, s
         TreeNodeIndex sendFirst = lists.sendRoundOffsets[round], sendLast = lists.sendRoundOffsets[round + 1];
         if (sendFirst != sendLast)
         {
-            TreeNodeIndex first = lists.sendOffsets[sendFirst];
-            TreeNodeIndex count = lists.sendOffsets[sendLast] - first;
-            gather(exec, sendIdx.subspan(first, count), globQ.data(), sendBuf.data() + first);
+            auto [offset, count] = range(lists.sendOffsets, sendFirst, sendLast);
+            gather(exec, sendIdx.subspan(offset, count), globQ.data(), sendBuf.data() + offset);
             if constexpr (execution::HaveGpu<Exec>{}) { syncGpu(exec); }
             for (TreeNodeIndex m = sendFirst; m < sendLast; ++m)
             {
-                mpiSendAsync(sendBuf.data() + lists.sendOffsets[m], lists.sendOffsets[m + 1] - lists.sendOffsets[m],
-                             lists.sendPeers[m], tag, sendRequests, comm);
+                auto [mOffset, mCount] = range(lists.sendOffsets, m, m + 1);
+                mpiSendAsync(sendBuf.data() + mOffset, mCount, lists.sendPeers[m], tag, sendRequests, comm);
             }
         }
 
         TreeNodeIndex recvFirst = lists.recvRoundOffsets[round], recvLast = lists.recvRoundOffsets[round + 1];
         if (recvFirst != recvLast)
         {
-            TreeNodeIndex first = lists.recvOffsets[recvFirst];
-            TreeNodeIndex count = lists.recvOffsets[recvLast] - first;
+            auto [offset, count] = range(lists.recvOffsets, recvFirst, recvLast);
             MPI_Waitall(recvLast - recvFirst, recvRequests.data() + recvFirst, MPI_STATUSES_IGNORE);
-            scatter(exec, recvIdx.subspan(first, count), recvBuf.data() + first, globQ.data());
+            scatter(exec, recvIdx.subspan(offset, count), recvBuf.data() + offset, globQ.data());
         }
 
-        TreeNodeIndex first = lists.computeRoundOffsets[round];
-        TreeNodeIndex count = lists.computeRoundOffsets[round + 1] - first;
-        upsweepNodes(computeIdx.subspan(first, count), globQ.data());
+        auto [offset, count] = range(lists.computeRoundOffsets, round, round + 1);
+        upsweepNodes(computeIdx.subspan(offset, count), globQ.data());
     }
 
     // Finish device access before the next sweep reuses the buffers.

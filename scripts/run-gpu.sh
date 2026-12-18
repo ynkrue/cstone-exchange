@@ -13,8 +13,9 @@
 # Submit from the repository root. Arguments: binary, then arguments passed to it.
 # GPU test on 4, 8, ... nodes up to the allocation (P 16 up), 4 ranks per node with one GPU each.
 # NODES overrides the node counts, e.g. NODES="3 4 5 6 8" sbatch scripts/run-gpu.sh
-export MPICH_GPU_IPC_THRESHOLD=1
-export MPIR_CVAR_ENABLE_NODE_COMM=1
+# GPU messages within a node of 512 B and more go through CUDA IPC. The default threshold (1024 B) makes
+# 512-1023 B slow (gromacs 784 B values), IPC below 512 B is slow too (29 us per message), so 512.
+export MPICH_GPU_IPC_THRESHOLD=512
 
 BIN=${1:-build/test_global_exchange_gromacs_gpu}
 shift
